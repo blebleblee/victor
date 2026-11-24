@@ -2,17 +2,25 @@
 # Build a self-contained Python 3.12 bundle (.tar.gz) and RPM inside a SLES 15 container.
 set -eu
 
-VERSION="${1:?Usage: build-sles-bundle.sh <version>}"
+VERSION="${1:?Usage: build-sles-bundle.sh <version> [rpm_release]}"
+RPM_RELEASE="${2:-1}"
 RPM_VERSION=$(printf '%s' "$VERSION" | tr '-' '~')
+
+UV_VERSION="0.13.9"
+UV_SHA256="a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
+UV_TGZ="uv-x86_64-unknown-linux-gnu.tar.gz"
 
 zypper --non-interactive install --no-recommends \
   curl tar gzip rpm-build findutils
 
-curl -LsSf https://astral.sh/uv/install.sh | sh
-export PATH="/root/.local/bin:$PATH"
+curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_TGZ}" -o "/tmp/${UV_TGZ}"
+printf '%s  %s\n' "$UV_SHA256" "/tmp/${UV_TGZ}" | sha256sum -c -
+tar -xzf "/tmp/${UV_TGZ}" -C /tmp
+UV_BIN="/tmp/uv-x86_64-unknown-linux-gnu/uv"
+rm -f "/tmp/${UV_TGZ}"
 
-uv python install 3.12
-PY_BIN=$(uv python find --managed-python 3.12)
+"$UV_BIN" python install 3.12
+PY_BIN=$("$UV_BIN" python find --managed-python 3.12)
 PY_HOME=$(dirname "$(dirname "$PY_BIN")")
 PY_VER=$("$PY_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
 
@@ -22,23 +30,23 @@ rm -rf "$BUNDLE_STAGE" /out
 mkdir -p "$BUNDLE_ROOT/bin" /out
 
 cp -a "$PY_HOME" "$BUNDLE_ROOT/python"
-uv venv --no-project --python "$BUNDLE_ROOT/python/bin/python${PY_VER}" "$BUNDLE_ROOT/venv"
-uv pip install --no-cache --python "$BUNDLE_ROOT/venv/bin/python" /work/dist/victor-*.whl
+"$UV_BIN" venv --no-project --python "$BUNDLE_ROOT/python/bin/python${PY_VER}" "$BUNDLE_ROOT/venv"
+"$UV_BIN" pip install --no-cache --python "$BUNDLE_ROOT/venv/bin/python" /work/dist/victor-*.whl
 
 rm -f "$BUNDLE_ROOT/venv/bin/python" "$BUNDLE_ROOT/venv/bin/python3" "$BUNDLE_ROOT/venv/bin/python${PY_VER}"
 ln -s "../../python/bin/python${PY_VER}" "$BUNDLE_ROOT/venv/bin/python${PY_VER}"
 ln -s "python${PY_VER}" "$BUNDLE_ROOT/venv/bin/python3"
 ln -s "python${PY_VER}" "$BUNDLE_ROOT/venv/bin/python"
 
+# Use `python -I` instead of exporting PYTHONHOME/PYTHONPATH so child tools (git, ssh,
+# ProxyCommand scripts, nmap, docker) inherit a clean host environment (X2).
 cat << EOF > "$BUNDLE_ROOT/bin/victor"
 #!/bin/sh
 set -eu
 SCRIPT_PATH=\$(readlink -f "\$0")
 BIN_DIR=\$(dirname "\$SCRIPT_PATH")
 BASE_DIR=\$(dirname "\$BIN_DIR")
-export PYTHONHOME="\$BASE_DIR/python"
-export PYTHONPATH="\$BASE_DIR/venv/lib/python${PY_VER}/site-packages\${PYTHONPATH:+:\$PYTHONPATH}"
-exec "\$BASE_DIR/python/bin/python${PY_VER}" -c 'import sys; from victor.cli import app; sys.argv[0] = "victor"; sys.exit(app())' "\$@"
+exec "\$BASE_DIR/python/bin/python${PY_VER}" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "victor"; from victor.cli import app; sys.exit(app())' "\$BASE_DIR/venv/lib/python${PY_VER}/site-packages" "\$@"
 EOF
 chmod 0755 "$BUNDLE_ROOT/bin/victor"
 
@@ -54,8 +62,10 @@ rm -rf /tmp/rpms
 mkdir -p /tmp/rpms
 rpmbuild -bb \
   --define "victor_version ${RPM_VERSION}" \
+  --define "victor_release ${RPM_RELEASE}" \
   --define "bundle_dir ${BUNDLE_ROOT}" \
   --define "sudoers_file /work/packaging/victor.sudoers" \
+  --define "license_file /work/LICENSE" \
   --define "_rpmdir /tmp/rpms" \
   /work/packaging/victor.spec
 

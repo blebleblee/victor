@@ -12,11 +12,10 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from jinja2 import Environment, PackageLoader
 from pydantic import BaseModel, Field
@@ -43,7 +42,13 @@ from victor.parsers.dhcpd import parse_dhcpd_conf
 DEFAULT_BIND9_IMAGE = os.environ.get("VICTOR_BIND9_IMAGE", "internetsystemsconsortium/bind9:9.18")
 DEFAULT_DHCPD_IMAGE = os.environ.get("VICTOR_DHCPD_IMAGE", "networkboot/dhcpd:latest")
 
-LocalCommandRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
+
+class LocalCommandRunner(Protocol):
+    """Callable executing a local validation command, optionally with stdin bytes."""
+
+    def __call__(
+        self, cmd: list[str], *, stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[str]: ...
 
 
 class BuildError(ValueError):
@@ -283,14 +288,27 @@ def _write_generated_file(
     )
 
 
-def _default_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+def _default_runner(
+    cmd: list[str], *, stdin_bytes: bytes | None = None
+) -> subprocess.CompletedProcess[str]:
+    raw = subprocess.run(cmd, input=stdin_bytes, capture_output=True, check=False)
+    return subprocess.CompletedProcess(
+        cmd,
+        raw.returncode,
+        stdout=raw.stdout.decode("utf-8", errors="replace"),
+        stderr=raw.stderr.decode("utf-8", errors="replace"),
+    )
 
 
-def _build_files_tar(entries: list[tuple[str, bytes]]) -> bytes:
-    """Build an in-memory uncompressed tar archive from `(arcname, data)` pairs."""
+def _build_files_tar(entries: list[tuple[str, bytes]], *, dirs: list[str] | None = None) -> bytes:
+    """Build an in-memory tar archive from directory paths and `(arcname, data)` file pairs."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
+        for rel_dir in dirs or []:
+            dir_info = tarfile.TarInfo(name=rel_dir.strip("/"))
+            dir_info.type = tarfile.DIRTYPE
+            dir_info.mode = 0o755
+            tf.addfile(dir_info)
         for arcname, data in entries:
             info = tarfile.TarInfo(name=arcname)
             info.size = len(data)
@@ -300,31 +318,13 @@ def _build_files_tar(entries: list[tuple[str, bytes]]) -> bytes:
 
 
 def _build_stage_tar(stage_dir: Path) -> bytes:
-    """Package all regular staged files into an in-memory tar archive."""
+    """Package all staged directories and regular files into an in-memory tar archive."""
+    all_paths = sorted(stage_dir.rglob("*"))
+    dirs = [p.relative_to(stage_dir).as_posix() for p in all_paths if p.is_dir()]
     entries = [
-        (file_path.relative_to(stage_dir).as_posix(), file_path.read_bytes())
-        for file_path in sorted(stage_dir.rglob("*"))
-        if file_path.is_file()
+        (p.relative_to(stage_dir).as_posix(), p.read_bytes()) for p in all_paths if p.is_file()
     ]
-    return _build_files_tar(entries)
-
-
-def _run_command_with_stdin(
-    runner: LocalCommandRunner,
-    cmd: list[str],
-    *,
-    stdin_bytes: bytes | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run `cmd`, streaming `stdin_bytes` when executing via the real `_default_runner`."""
-    if runner is _default_runner and stdin_bytes is not None:
-        raw = subprocess.run(cmd, input=stdin_bytes, capture_output=True, check=False)
-        return subprocess.CompletedProcess(
-            cmd,
-            raw.returncode,
-            stdout=raw.stdout.decode("utf-8", errors="replace"),
-            stderr=raw.stderr.decode("utf-8", errors="replace"),
-        )
-    return runner(cmd)
+    return _build_files_tar(entries, dirs=dirs)
 
 
 def _self_audit_generated(
@@ -569,6 +569,11 @@ def _run_native_or_docker_validators(
                 staging_dir=srv_stage,
                 inventory=inventory,
             )
+            # named-checkconf -t validates `directory` (`named_data_dir`) and subdirs even when
+            # secondary servers ship no pre-populated zone files in the stage tree (X1).
+            data_rel = server_cfg.paths.named_data_dir.lstrip("/")
+            (srv_stage / data_rel / "master").mkdir(parents=True, exist_ok=True)
+            (srv_stage / data_rel / "slave").mkdir(parents=True, exist_ok=True)
 
             local_named_conf: Path | None = None
             local_dhcpd_conf: Path | None = None
@@ -587,6 +592,7 @@ def _run_native_or_docker_validators(
             ):
                 stage_tar = _build_stage_tar(srv_stage)
 
+            stage_data_root = posixpath.join("/tmp/victor-stage", data_rel)
             if local_named:
                 if is_root or local_named_conf is None:
                     cmd = [local_named, "-t", str(srv_stage), server_cfg.paths.named_conf]
@@ -613,13 +619,13 @@ def _run_native_or_docker_validators(
                     bind9_image,
                     "-c",
                     (
-                        "mkdir -p /tmp/victor-stage && "
+                        f"mkdir -p {shlex.quote(stage_data_root)} && "
                         "tar -xf - -C /tmp/victor-stage && "
                         f"exec named-checkconf -t /tmp/victor-stage "
                         f"{shlex.quote(server_cfg.paths.named_conf)}"
                     ),
                 ]
-                proc = _run_command_with_stdin(runner, cmd, stdin_bytes=stage_tar)
+                proc = runner(cmd, stdin_bytes=stage_tar)
                 results.append(
                     ValidationCheckResult(
                         name="named-checkconf",
@@ -648,8 +654,7 @@ def _run_native_or_docker_validators(
                             )
                         elif docker_ok and docker_bin is not None:
                             rel_zone = z_file.relative_to(srv_stage).as_posix()
-                            proc = _run_command_with_stdin(
-                                runner,
+                            proc = runner(
                                 [
                                     docker_bin,
                                     "run",
@@ -720,7 +725,7 @@ def _run_native_or_docker_validators(
                         f"exec dhcpd -t -cf {shlex.quote(server_cfg.paths.dhcpd_conf)}"
                     ),
                 ]
-                proc = _run_command_with_stdin(runner, docker_cmd, stdin_bytes=dhcp_tar)
+                proc = runner(docker_cmd, stdin_bytes=dhcp_tar)
                 results.append(
                     ValidationCheckResult(
                         name="dhcpd -t",

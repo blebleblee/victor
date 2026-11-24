@@ -249,6 +249,11 @@ def test_deploy_full_success_freezes_reverse_zones_and_splices_live_ddns(tmp_pat
     assert report.rolled_back is False
     assert order == ["secondary", "primary"]
     assert all(r.validated and r.swapped and r.reloaded for r in report.servers.values())
+    # Secondary remote validation stage prepares var/lib/named/master and slave dirs (X1)
+    assert any(
+        "var/lib/named/slave" in cmd and "named-checkconf -t" not in cmd
+        for cmd in transports["secondary"].commands
+    )
 
     # Verify both forward and reverse DDNS zones were frozen and thawed
     pri_cmds = transports["primary"].commands
@@ -618,3 +623,47 @@ def test_deploy_rollback_serial_bump_error_keeps_rolled_back_true_when_cp_succee
     assert report.rolled_back is True
     assert transports["primary"].files["/var/lib/named/master/home.arpa.zone"] == live_zone
     assert any("falling back to cp" in w for w in report.servers["primary"].warnings)
+
+
+def test_deploy_secondary_without_zone_files_creates_named_data_dirs_before_checkconf(
+    tmp_path: Path,
+) -> None:
+    _build_sample(tmp_path)
+    created_dirs: set[str] = set()
+
+    class _StrictCheckconfSecondaryTransport(FakeDeployTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            if command.startswith("mkdir -p "):
+                head = command.split(" && ", maxsplit=1)[0]
+                created_dirs.update(shlex.split(head)[2:])
+            if command.startswith("named-checkconf -t "):
+                tokens = shlex.split(command)
+                stage_root = tokens[tokens.index("-t") + 1]
+                expected_slave = posixpath.join(stage_root, "var/lib/named/slave")
+                if expected_slave not in created_dirs:
+                    return CommandResult(
+                        command,
+                        1,
+                        "",
+                        "change directory to '/var/lib/named' failed: file not found",
+                    )
+            return super().run(command, sudo=sudo)
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        return _StrictCheckconfSecondaryTransport(
+            srv,
+            files={
+                "/etc/named.conf": b"// old sec named\n",
+                "/etc/dhcpd.conf": b"# old sec dhcpd\n",
+            },
+        )
+
+    report = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        server_filter="secondary",
+        auto_approve=True,
+        transport_factory=factory,
+    )
+    assert report.succeeded is True
+    assert report.servers["secondary"].validated is True

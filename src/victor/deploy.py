@@ -289,9 +289,13 @@ def _run_remote_validation(
     """Validate staged configs on the target server before swapping live files."""
     inc_dir = server_cfg.paths.named_include_dir
     stage_inc = posixpath.join(stage_dir, inc_dir.lstrip("/"))
+    data_rel = server_cfg.paths.named_data_dir.lstrip("/")
+    stage_master = posixpath.join(stage_dir, data_rel, "master")
+    stage_slave = posixpath.join(stage_dir, data_rel, "slave")
     transport.run(
-        f"mkdir -p {shlex.quote(stage_inc)} && cp -f {shlex.quote(inc_dir)}/*.key "
-        f"{shlex.quote(stage_inc)}/ 2>/dev/null || true",
+        f"mkdir -p {shlex.quote(stage_inc)} {shlex.quote(stage_master)} "
+        f"{shlex.quote(stage_slave)} && "
+        f"cp -f {shlex.quote(inc_dir)}/*.key {shlex.quote(stage_inc)}/ 2>/dev/null || true",
         sudo=True,
     )
 

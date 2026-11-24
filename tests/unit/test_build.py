@@ -8,7 +8,6 @@ import subprocess
 import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -169,7 +168,7 @@ def test_build_renders_primary_secondary_ptrs_and_preserves_ddns(tmp_path: Path)
         _config(),
         base_dir=tmp_path,
         now=fixed_now,
-        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+        runner=lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
     )
 
     assert manifest.serials["home.arpa"] == 2026112410  # bumped above snapshot 2026112409
@@ -282,7 +281,7 @@ iot IN A 192.168.1.180
         build_configs(
             _config(),
             base_dir=tmp_path,
-            runner=lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "syntax error"),
+            runner=lambda cmd, **_: subprocess.CompletedProcess(cmd, 1, "", "syntax error"),
         )
     assert not (tmp_path / "generated" / "build-manifest.json").exists()
 
@@ -290,7 +289,7 @@ iot IN A 192.168.1.180
     manifest = build_configs(
         _config(),
         base_dir=tmp_path,
-        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+        runner=lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
     )
     assert "0.168.192.in-addr.arpa" in manifest.ddns_zones
     zone_txt = (
@@ -308,7 +307,7 @@ def test_build_output_dir_preserves_unrelated_files(tmp_path: Path) -> None:
         _config(),
         base_dir=tmp_path,
         output_dir=tmp_path,
-        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+        runner=lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
     )
     assert keep_file.read_text(encoding="utf-8") == "do not wipe\n"
     assert (tmp_path / "primary" / "etc" / "named.conf").is_file()
@@ -331,7 +330,7 @@ def test_build_output_dir_preserves_unrelated_files(tmp_path: Path) -> None:
         single_cfg,
         base_dir=tmp_path,
         output_dir=tmp_path,
-        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+        runner=lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
     )
     assert keep_file.read_text(encoding="utf-8") == "do not wipe\n"
     assert not (tmp_path / "secondary").exists()
@@ -348,29 +347,23 @@ def test_docker_validation_streams_tar_without_bind_mounts(
 
     docker_runs: list[tuple[list[str], list[str]]] = []
 
-    def _fake_subprocess_run(
-        cmd: list[str],
-        *,
-        input: bytes | None = None,
-        capture_output: bool = False,
-        text: bool = False,
-        check: bool = False,
-    ) -> subprocess.CompletedProcess[Any]:
+    def _custom_runner(
+        cmd: list[str], *, stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[str]:
         if len(cmd) >= 2 and cmd[1] == "info":
-            return subprocess.CompletedProcess(cmd, 0, "26.1.0\n" if text else b"26.1.0\n", b"")
-        assert input is not None, f"Expected tar stream on stdin for {cmd}"
-        with tarfile.open(fileobj=io.BytesIO(input), mode="r:") as tf:
+            return subprocess.CompletedProcess(cmd, 0, "26.1.0\n", "")
+        assert stdin_bytes is not None, f"Expected tar stream on stdin for {cmd}"
+        with tarfile.open(fileobj=io.BytesIO(stdin_bytes), mode="r:") as tf:
             names = tf.getnames()
         docker_runs.append((list(cmd), names))
-        return subprocess.CompletedProcess(cmd, 0, b"OK\n", b"")
-
-    monkeypatch.setattr("victor.build.subprocess.run", _fake_subprocess_run)
+        return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
 
     manifest = build_configs(
         _config(),
         base_dir=tmp_path,
         validate=True,
         require_validation=True,
+        runner=_custom_runner,
     )
     assert any(v.backend == "docker" and v.status == "pass" for v in manifest.validations)
     assert docker_runs
@@ -382,6 +375,16 @@ def test_docker_validation_streams_tar_without_bind_mounts(
         assert cmd[ep_idx + 1] == "sh"
         assert any(name.endswith(".conf") or name.endswith(".zone") for name in tar_names)
     shell_cmds = [cmd[-1] for cmd, _ in docker_runs]
-    assert any("named-checkconf -t /tmp/victor-stage" in c for c in shell_cmds)
+    named_conf_runs = [
+        (cmd[-1], names)
+        for cmd, names in docker_runs
+        if "named-checkconf -t /tmp/victor-stage" in cmd[-1]
+    ]
+    assert len(named_conf_runs) == 2
+    # Both primary AND secondary stage tarballs include named_data_dir subdirs (X1)
+    for _, names in named_conf_runs:
+        assert "var/lib/named" in names
+        assert "var/lib/named/master" in names
+        assert "var/lib/named/slave" in names
     assert any("named-checkzone home.arpa" in c for c in shell_cmds)
     assert any("dhcpd -t -cf" in c for c in shell_cmds)

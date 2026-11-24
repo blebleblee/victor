@@ -3,10 +3,11 @@
 
 Name:           victor
 Version:        %{victor_version}
-Release:        1%{?dist}
+Release:        %{?victor_release}%{!?victor_release:1}%{?dist}
 Summary:        DevOps CLI for BIND9, ISC DHCP, and AdGuard Home configs
 License:        MIT
 URL:            https://github.com/example/victor
+BuildArch:      x86_64
 AutoReqProv:    no
 
 %description
@@ -17,13 +18,17 @@ SLES 15 servers. Packaged with a self-contained Python 3.12 runtime under
 
 %install
 rm -rf %{buildroot}
-mkdir -p %{buildroot}/usr/lib %{buildroot}/usr/bin %{buildroot}%{_datadir}/doc/victor
+mkdir -p %{buildroot}/usr/lib %{buildroot}/usr/bin \
+         %{buildroot}%{_datadir}/doc/victor \
+         %{buildroot}%{_datadir}/licenses/victor
 cp -a %{bundle_dir} %{buildroot}/usr/lib/victor
 ln -s ../lib/victor/bin/victor %{buildroot}/usr/bin/victor
 install -m 0644 %{sudoers_file} %{buildroot}%{_datadir}/doc/victor/victor.sudoers
+install -m 0644 %{license_file} %{buildroot}%{_datadir}/licenses/victor/LICENSE
 
 %files
 %defattr(-,root,root,-)
 /usr/lib/victor
 /usr/bin/victor
 %doc %{_datadir}/doc/victor/victor.sudoers
+%license %{_datadir}/licenses/victor/LICENSE
