@@ -1,0 +1,184 @@
+"""Unit tests for safe SSH config pulling and rndc freeze/thaw handling."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, datetime
+from pathlib import Path
+
+from victor.config import ServerConfig, VictorConfig
+from victor.pull import pull_snapshots
+from victor.transport import CommandResult, RemoteTransport
+
+
+class FakeTransport(RemoteTransport):
+    """In-memory mock of RemoteTransport for deterministic pull tests."""
+
+    def __init__(
+        self,
+        *,
+        files: dict[str, bytes],
+        dirs: dict[str, list[str]],
+        fail_read_paths: set[str] | None = None,
+        use_sudo: bool = True,
+    ) -> None:
+        self.files = files
+        self.dirs = dirs
+        self.fail_read_paths = fail_read_paths or set()
+        self.use_sudo = use_sudo
+        self.commands: list[str] = []
+        self.closed = False
+
+    def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+        recorded = f"sudo -n {command}" if (sudo and self.use_sudo) else command
+        self.commands.append(recorded)
+        if command.startswith("ip -j neigh"):
+            payload = '[{"dst":"192.168.0.50","lladdr":"aa:bb:cc:dd:ee:ff"}]'
+            return CommandResult(recorded, 0, payload, "")
+        if command.startswith("ss -tulnp"):
+            return CommandResult(recorded, 0, "udp UNCONN 0 0 127.0.0.1:5353 0.0.0.0:*\n", "")
+        if command.startswith("named -v"):
+            return CommandResult(recorded, 0, "BIND 9.18.28 (Extended Support Version)\n", "")
+        if command.startswith("dhcpd --version"):
+            return CommandResult(recorded, 0, "", "isc-dhcpd-4.4.3\n")
+        if command.startswith("systemctl is-active"):
+            return CommandResult(recorded, 0, "active\nactive\n", "")
+        return CommandResult(recorded, 0, "", "")
+
+    def file_exists(self, remote_path: str) -> bool:
+        return remote_path in self.files
+
+    def is_dir(self, remote_path: str) -> bool:
+        return remote_path in self.dirs
+
+    def read_bytes(self, remote_path: str) -> bytes:
+        if remote_path in self.fail_read_paths:
+            raise OSError("Simulated SFTP permission error")
+        return self.files[remote_path]
+
+    def list_files_recursive(self, remote_dir: str) -> list[str]:
+        return list(self.dirs.get(remote_dir, []))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _sample_config() -> VictorConfig:
+    return VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa", "lab.home.arpa"],
+            },
+            "servers": {
+                "primary": {"role": "primary", "host": "primary.home.arpa", "use_sudo": True},
+                "secondary": {"role": "secondary", "host": "nuc.home.arpa", "use_sudo": True},
+            },
+        }
+    )
+
+
+def test_pull_freezes_and_thaws_ddns_zones_and_skips_secrets(tmp_path: Path) -> None:
+    transports: dict[str, FakeTransport] = {}
+
+    def factory(server: ServerConfig) -> RemoteTransport:
+        if server.role == "primary":
+            tr = FakeTransport(
+                files={
+                    "/etc/named.conf": b'options { directory "/var/lib/named"; };\n',
+                    "/etc/named.d/rndc.key": b"SECRET_KEY_DO_NOT_PULL",
+                    "/var/lib/named/master/home.arpa.zone": b"$ORIGIN home.arpa.\n",
+                    "/var/lib/named/master/home.arpa.zone.jnl": b"\x00\x01binary",
+                    "/etc/dhcpd.conf": b"subnet 192.168.0.0 netmask 255.255.254.0 {}\n",
+                    "/etc/sysconfig/dhcpd": b'DHCPD_INTERFACE="eth0"\n',
+                    "/var/lib/dhcp/var/lib/dhcp/db/dhcpd.leases": b"lease 192.168.0.100 {}\n",
+                },
+                dirs={
+                    "/etc/named.d": ["/etc/named.d/rndc.key"],
+                    "/var/lib/named": [
+                        "/var/lib/named/master/home.arpa.zone",
+                        "/var/lib/named/master/home.arpa.zone.jnl",
+                    ],
+                },
+            )
+        else:
+            tr = FakeTransport(
+                files={
+                    "/etc/named.conf": b'options { directory "/var/lib/named"; };\n',
+                    "/etc/dhcpd.conf": b'failover peer "homelab" {}\n',
+                    "/etc/sysconfig/dhcpd": b'DHCPD_INTERFACE="eth0"\n',
+                    "/var/lib/dhcp/db/dhcpd.leases": b"lease 192.168.0.101 {}\n",
+                },
+                dirs={"/etc/named.d": [], "/var/lib/named": []},
+            )
+        transports[server.role] = tr
+        return tr
+
+    fixed_now = datetime(2026, 11, 24, 18, 0, 0, tzinfo=UTC)
+    manifest = pull_snapshots(
+        _sample_config(),
+        base_dir=tmp_path,
+        transport_factory=factory,
+        now=fixed_now,
+    )
+
+    assert manifest.snapshot_id == "20261124T180000Z"
+    latest_text = (tmp_path / "snapshots" / "LATEST").read_text(encoding="utf-8").strip()
+    assert latest_text == "20261124T180000Z"
+
+    primary_cmds = transports["primary"].commands
+    assert primary_cmds[0] == "sudo -n rndc freeze home.arpa"
+    assert primary_cmds[1] == "sudo -n rndc freeze lab.home.arpa"
+    assert primary_cmds[-2] == "sudo -n rndc thaw lab.home.arpa"
+    assert primary_cmds[-1] == "sudo -n rndc thaw home.arpa"
+
+    # Secondary should never freeze/thaw DDNS zones.
+    assert not any("rndc" in cmd for cmd in transports["secondary"].commands)
+
+    # Secret keys and binary journals must not be pulled.
+    primary_remote_paths = {f.remote_path for f in manifest.servers["primary"].files}
+    assert "/etc/named.d/rndc.key" not in primary_remote_paths
+    assert "/var/lib/named/master/home.arpa.zone.jnl" not in primary_remote_paths
+    assert "/var/lib/dhcp/var/lib/dhcp/db/dhcpd.leases" in primary_remote_paths
+
+    # Verify SHA-256 integrity for pulled zone file.
+    zone_entry = next(
+        f for f in manifest.servers["primary"].files if f.remote_path.endswith("home.arpa.zone")
+    )
+    zone_disk = tmp_path / "snapshots" / "20261124T180000Z" / zone_entry.local_rel_path
+    assert hashlib.sha256(zone_disk.read_bytes()).hexdigest() == zone_entry.sha256
+
+    # Diagnostics saved.
+    diag_dir = tmp_path / "snapshots" / "20261124T180000Z" / "primary" / "diagnostics"
+    assert (diag_dir / "neighbors.json").exists()
+    assert (diag_dir / "sockets.txt").exists()
+    assert transports["primary"].closed
+    assert transports["secondary"].closed
+
+
+def test_pull_always_thaws_even_when_file_read_fails(tmp_path: Path) -> None:
+    captured: list[FakeTransport] = []
+
+    def factory(server: ServerConfig) -> RemoteTransport:
+        tr = FakeTransport(
+            files={"/etc/named.conf": b"bad"},
+            dirs={"/etc/named.d": [], "/var/lib/named": []},
+            fail_read_paths={"/etc/named.conf"},
+            use_sudo=server.use_sudo,
+        )
+        captured.append(tr)
+        return tr
+
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {"ddns_zones": ["home.arpa"]},
+            "servers": {"primary": {"role": "primary", "host": "p1", "use_sudo": False}},
+        }
+    )
+
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    assert "rndc freeze home.arpa" in captured[0].commands
+    assert "rndc thaw home.arpa" in captured[0].commands
+    assert any("Could not read /etc/named.conf" in w for w in manifest.servers["primary"].warnings)

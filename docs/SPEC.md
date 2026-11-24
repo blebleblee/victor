@@ -37,13 +37,13 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 
 ---
 
-## 3. Target Infrastructure Model
+## 3. Target Infrastructure Model (SLES 15)
 
-| Component | Primary Server | Secondary Server (NUC) |
+| Component | Primary Server (SLES 15) | Secondary Server — NUC (SLES 15) |
 | :--- | :--- | :--- |
-| **DNS (`named`)** | Master for main zone, `lab` subzone, reverse `/23` PTR; accepts DHCP DDNS updates; forwards internet queries to local AdGuard container | Slave/secondary via `AXFR`/NOTIFY; forwards internet queries to local AdGuard container |
+| **DNS (`named.service`)** | Master (`/etc/named.conf`, `/etc/named.d/`, `/var/lib/named/`) for main zone, `lab` subzone, reverse `/23` PTR; accepts DHCP DDNS updates; forwards internet queries to local AdGuard container | Slave/secondary via `AXFR`/NOTIFY; forwards internet queries to local AdGuard container |
 | **Upstream DNS** | Containerized AdGuard Home (local port) | Containerized AdGuard Home (local port) |
-| **DHCP (`dhcpd`)** | Failover primary; `/23` dynamic pool + static host reservations | Failover secondary; `/23` dynamic pool + mirrored static host reservations |
+| **DHCP (`dhcpd.service`)** | Failover primary (`/etc/dhcpd.conf`, `/etc/sysconfig/dhcpd`, `/var/lib/dhcp/db/dhcpd.leases`); `/23` dynamic pool + static host reservations | Failover secondary; `/23` dynamic pool + mirrored static host reservations |
 | **Tracking** | Local Git repo pushed to Gitea | Synchronized via Victor SSH deploy |
 
 ---

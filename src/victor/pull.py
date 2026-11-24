@@ -1,0 +1,282 @@
+"""Safe SSH snapshot puller for BIND9, ISC DHCP, and LAN neighbor state."""
+
+from __future__ import annotations
+
+import hashlib
+import posixpath
+import shlex
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from victor.config import ServerConfig, VictorConfig
+from victor.transport import ParamikoTransport, RemoteTransport
+
+TransportFactory = Callable[[ServerConfig], RemoteTransport]
+
+# Skip binary BIND journals, sockets, and private key material so secrets never enter Git snapshots.
+SKIP_SUFFIXES = (".jnl", ".key", ".pem", ".pid", ".sock")
+SKIP_FILENAMES = {"rndc.key"}
+
+
+class PulledFile(BaseModel):
+    """Metadata for a single file captured in a snapshot."""
+
+    remote_path: str
+    local_rel_path: str
+    sha256: str
+    size_bytes: int
+
+
+class ServerSnapshot(BaseModel):
+    """Snapshot details for one server."""
+
+    server_name: str
+    role: str
+    host: str
+    frozen_zones: list[str] = Field(default_factory=list)
+    files: list[PulledFile] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PullManifest(BaseModel):
+    """Root manifest stored alongside every pulled snapshot."""
+
+    snapshot_id: str
+    created_at: str
+    servers: dict[str, ServerSnapshot] = Field(default_factory=dict)
+
+
+def _should_skip_remote_file(remote_path: str) -> bool:
+    name = posixpath.basename(remote_path)
+    if name in SKIP_FILENAMES:
+        return True
+    return remote_path.endswith(SKIP_SUFFIXES)
+
+
+def _write_snapshot_bytes(
+    *,
+    snapshot_root: Path,
+    server_name: str,
+    remote_path: str,
+    data: bytes,
+) -> PulledFile:
+    rel_under_server = remote_path.lstrip("/")
+    local_rel = Path(server_name) / "files" / rel_under_server
+    dest = snapshot_root / local_rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+
+    digest = hashlib.sha256(data).hexdigest()
+    return PulledFile(
+        remote_path=remote_path,
+        local_rel_path=local_rel.as_posix(),
+        sha256=digest,
+        size_bytes=len(data),
+    )
+
+
+def _write_diagnostic(
+    *,
+    snapshot_root: Path,
+    server_name: str,
+    filename: str,
+    content: str,
+) -> None:
+    dest = snapshot_root / server_name / "diagnostics" / filename
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+
+
+def _collect_remote_targets(transport: RemoteTransport, server: ServerConfig) -> list[str]:
+    paths = server.paths
+    candidates: list[str] = [
+        paths.named_conf,
+        paths.dhcpd_conf,
+        paths.dhcpd_sysconfig,
+    ]
+
+    if transport.file_exists(paths.dhcpd_leases):
+        candidates.append(paths.dhcpd_leases)
+    else:
+        # SLES 15 chrooted dhcpd often places leases under /var/lib/dhcp/var/lib/dhcp/db/
+        chroot_leases = "/var/lib/dhcp" + paths.dhcpd_leases
+        if transport.file_exists(chroot_leases):
+            candidates.append(chroot_leases)
+
+    for directory in (paths.named_include_dir, paths.named_data_dir):
+        candidates.extend(transport.list_files_recursive(directory))
+
+    # Deduplicate while preserving deterministic order.
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in candidates:
+        if item not in seen and not _should_skip_remote_file(item):
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
+def _pull_single_server(
+    *,
+    server_name: str,
+    server: ServerConfig,
+    ddns_zones: list[str],
+    freeze_ddns: bool,
+    snapshot_root: Path,
+    transport: RemoteTransport,
+) -> ServerSnapshot:
+    snapshot = ServerSnapshot(
+        server_name=server_name,
+        role=server.role,
+        host=server.host,
+    )
+
+    zones_to_freeze = ddns_zones if (freeze_ddns and server.role == "primary") else []
+    frozen_zones: list[str] = []
+
+    try:
+        for zone in zones_to_freeze:
+            res = transport.run(f"rndc freeze {shlex.quote(zone)}", sudo=True)
+            if res.returncode == 0:
+                frozen_zones.append(zone)
+            else:
+                detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+                snapshot.warnings.append(f"Failed to freeze zone '{zone}': {detail}")
+        snapshot.frozen_zones = list(frozen_zones)
+
+        for remote_path in _collect_remote_targets(transport, server):
+            if not transport.file_exists(remote_path):
+                snapshot.warnings.append(f"Missing remote file: {remote_path}")
+                continue
+            try:
+                data = transport.read_bytes(remote_path)
+            except OSError as exc:
+                snapshot.warnings.append(f"Could not read {remote_path}: {exc}")
+                continue
+            pulled = _write_snapshot_bytes(
+                snapshot_root=snapshot_root,
+                server_name=server_name,
+                remote_path=remote_path,
+                data=data,
+            )
+            snapshot.files.append(pulled)
+
+        _capture_diagnostics(
+            transport=transport,
+            server=server,
+            server_name=server_name,
+            snapshot_root=snapshot_root,
+            warnings=snapshot.warnings,
+        )
+    finally:
+        for zone in reversed(frozen_zones):
+            thaw_res = transport.run(f"rndc thaw {shlex.quote(zone)}", sudo=True)
+            if thaw_res.returncode != 0:
+                detail = (
+                    thaw_res.stderr or thaw_res.stdout
+                ).strip() or f"exit {thaw_res.returncode}"
+                snapshot.warnings.append(f"CRITICAL: Failed to thaw zone '{zone}': {detail}")
+
+    return snapshot
+
+
+def _capture_diagnostics(
+    *,
+    transport: RemoteTransport,
+    server: ServerConfig,
+    server_name: str,
+    snapshot_root: Path,
+    warnings: list[str],
+) -> None:
+    neigh = transport.run("ip -j neigh show")
+    if neigh.returncode != 0 or not neigh.stdout.strip():
+        neigh = transport.run("ip neigh show")
+        ext = "txt"
+    else:
+        ext = "json"
+    if neigh.returncode == 0:
+        _write_diagnostic(
+            snapshot_root=snapshot_root,
+            server_name=server_name,
+            filename=f"neighbors.{ext}",
+            content=neigh.stdout,
+        )
+    else:
+        warnings.append("Failed to collect neighbor table (ip neigh show)")
+
+    commands = [
+        ("sockets.txt", "ss -tulnp", True),
+        ("named_version.txt", "named -v", False),
+        ("dhcpd_version.txt", "dhcpd --version", False),
+        (
+            "services.txt",
+            (
+                f"systemctl is-active {shlex.quote(server.paths.named_service)} "
+                f"{shlex.quote(server.paths.dhcpd_service)}"
+            ),
+            False,
+        ),
+    ]
+    for filename, cmd, use_sudo in commands:
+        res = transport.run(cmd, sudo=use_sudo)
+        output = res.stdout if res.stdout.strip() else res.stderr
+        if output.strip():
+            _write_diagnostic(
+                snapshot_root=snapshot_root,
+                server_name=server_name,
+                filename=filename,
+                content=output,
+            )
+
+
+def pull_snapshots(
+    config: VictorConfig,
+    *,
+    base_dir: Path,
+    server_filter: str | None = None,
+    freeze_ddns: bool = True,
+    transport_factory: TransportFactory | None = None,
+    now: datetime | None = None,
+) -> PullManifest:
+    """Pull BIND9, ISC DHCP, and runtime diagnostics from configured servers."""
+    factory: TransportFactory = transport_factory or ParamikoTransport
+    timestamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    snapshots_base = base_dir / config.workspace.snapshots_dir
+    snapshot_root = snapshots_base / timestamp
+    snapshot_root.mkdir(parents=True, exist_ok=True)
+
+    targets = (
+        {server_filter: config.servers[server_filter]}
+        if server_filter is not None
+        else config.servers
+    )
+
+    manifest = PullManifest(
+        snapshot_id=timestamp,
+        created_at=(now or datetime.now(UTC)).isoformat(),
+    )
+
+    for server_name, server_cfg in targets.items():
+        transport = factory(server_cfg)
+        try:
+            snap = _pull_single_server(
+                server_name=server_name,
+                server=server_cfg,
+                ddns_zones=config.network.ddns_zones,
+                freeze_ddns=freeze_ddns,
+                snapshot_root=snapshot_root,
+                transport=transport,
+            )
+            manifest.servers[server_name] = snap
+        finally:
+            transport.close()
+
+    (snapshot_root / "manifest.json").write_text(
+        manifest.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (snapshots_base / "LATEST").write_text(f"{timestamp}\n", encoding="utf-8")
+    return manifest

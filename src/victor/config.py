@@ -1,0 +1,141 @@
+"""Configuration models and loader for Victor workspaces."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, IPvAnyAddress, field_validator
+
+
+class ServerPaths(BaseModel):
+    """Filesystem and systemd paths on a target server (SLES 15 defaults)."""
+
+    named_conf: str = "/etc/named.conf"
+    named_include_dir: str = "/etc/named.d"
+    named_data_dir: str = "/var/lib/named"
+    dhcpd_conf: str = "/etc/dhcpd.conf"
+    dhcpd_sysconfig: str = "/etc/sysconfig/dhcpd"
+    dhcpd_leases: str = "/var/lib/dhcp/db/dhcpd.leases"
+    named_service: str = "named.service"
+    dhcpd_service: str = "dhcpd.service"
+
+
+class ServerConfig(BaseModel):
+    """SSH and service settings for a primary or secondary DNS/DHCP host."""
+
+    role: Literal["primary", "secondary"]
+    host: str = Field(description="Hostname, IP, or ~/.ssh/config alias")
+    port: int = Field(default=22, ge=1, le=65535)
+    user: str | None = Field(default=None, description="SSH user; falls back to ~/.ssh/config")
+    key_path: Path | None = Field(default=None, description="Optional explicit SSH private key")
+    use_sudo: bool = Field(default=False, description="Prefix privileged commands with sudo -n")
+    adguard_host: str = Field(default="127.0.0.1")
+    adguard_port: int = Field(default=5353, ge=1, le=65535)
+    paths: ServerPaths = Field(default_factory=ServerPaths)
+
+
+class NetworkPolicy(BaseModel):
+    """Top-level network and zone policy managed by Victor."""
+
+    subnet_cidr: str = Field(default="192.168.0.0/23")
+    main_domain: str = Field(default="home.arpa")
+    lab_domain: str = Field(default="lab.home.arpa")
+    ddns_zones: list[str] = Field(default_factory=list)
+    dns_listen_ips: list[IPvAnyAddress] = Field(default_factory=list)
+
+    @field_validator("subnet_cidr")
+    @classmethod
+    def validate_cidr(cls, value: str) -> str:
+        """Validate IPv4/IPv6 network CIDR notation."""
+        import ipaddress
+
+        network = ipaddress.ip_network(value, strict=False)
+        return str(network)
+
+
+class WorkspaceLayout(BaseModel):
+    """Relative directories inside a Victor GitOps repository."""
+
+    snapshots_dir: Path = Path("snapshots")
+    inventory_dir: Path = Path("inventory")
+    generated_dir: Path = Path("generated")
+
+
+class VictorConfig(BaseModel):
+    """Root configuration schema loaded from victor.yaml."""
+
+    version: int = 1
+    workspace: WorkspaceLayout = Field(default_factory=WorkspaceLayout)
+    network: NetworkPolicy = Field(default_factory=NetworkPolicy)
+    servers: dict[str, ServerConfig]
+
+    @field_validator("servers")
+    @classmethod
+    def validate_servers(cls, value: dict[str, ServerConfig]) -> dict[str, ServerConfig]:
+        """Ensure at least one server and at most one primary role are configured."""
+        if not value:
+            raise ValueError("At least one server must be configured under 'servers'.")
+        primaries = [name for name, cfg in value.items() if cfg.role == "primary"]
+        if len(primaries) > 1:
+            raise ValueError(f"Expected at most one primary server, found: {primaries}")
+        return value
+
+
+def load_config(path: Path) -> VictorConfig:
+    """Load and validate a victor.yaml configuration file."""
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected a YAML mapping in {path}")
+    return VictorConfig.model_validate(raw)
+
+
+def render_example_config() -> str:
+    """Return a documented example victor.yaml with SLES 15 defaults."""
+    return """# Victor workspace configuration (SLES 15 defaults)
+version: 1
+
+workspace:
+  snapshots_dir: snapshots
+  inventory_dir: inventory
+  generated_dir: generated
+
+network:
+  subnet_cidr: 192.168.0.0/23
+  main_domain: example.home
+  lab_domain: lab.example.home
+  ddns_zones:
+    - example.home
+    - lab.example.home
+
+servers:
+  primary:
+    role: primary
+    host: homelab-primary   # IP, DNS name, or ~/.ssh/config alias
+    port: 22
+    user: root
+    use_sudo: false
+    adguard_host: 127.0.0.1
+    adguard_port: 5353
+    paths:
+      named_conf: /etc/named.conf
+      named_include_dir: /etc/named.d
+      named_data_dir: /var/lib/named
+      dhcpd_conf: /etc/dhcpd.conf
+      dhcpd_sysconfig: /etc/sysconfig/dhcpd
+      dhcpd_leases: /var/lib/dhcp/db/dhcpd.leases
+      named_service: named.service
+      dhcpd_service: dhcpd.service
+
+  secondary:
+    role: secondary
+    host: homelab-nuc
+    port: 22
+    user: root
+    use_sudo: false
+    adguard_host: 127.0.0.1
+    adguard_port: 5353
+"""
