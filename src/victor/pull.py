@@ -196,12 +196,15 @@ def _pull_single_server(
         )
     finally:
         for zone in reversed(frozen_zones):
-            thaw_res = transport.run(f"rndc thaw {shlex.quote(zone)}", sudo=True)
-            if thaw_res.returncode != 0:
-                detail = (
-                    thaw_res.stderr or thaw_res.stdout
-                ).strip() or f"exit {thaw_res.returncode}"
-                snapshot.warnings.append(f"CRITICAL: Failed to thaw zone '{zone}': {detail}")
+            try:
+                thaw_res = transport.run(f"rndc thaw {shlex.quote(zone)}", sudo=True)
+                if thaw_res.returncode != 0:
+                    detail = (
+                        thaw_res.stderr or thaw_res.stdout
+                    ).strip() or f"exit {thaw_res.returncode}"
+                    snapshot.warnings.append(f"CRITICAL: Failed to thaw zone '{zone}': {detail}")
+            except OSError as exc:
+                snapshot.warnings.append(f"CRITICAL: Failed to thaw zone '{zone}': {exc}")
 
     return snapshot
 

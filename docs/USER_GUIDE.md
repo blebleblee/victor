@@ -62,7 +62,7 @@ victor init .
 
 (`victor init` creates `.gitignore`, `victor.example.yaml`, `victor.yaml`, `snapshots/`, `inventory/`, and `generated/`.)
 
-Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP. To accept an unknown host key on first connect (not recommended for production), set `strict_host_key_checking: false` under the server entry; otherwise populate `~/.ssh/known_hosts` with `ssh-keyscan` first.
+Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP. To accept an unknown host key on first connect (not recommended for production), set `strict_host_key_checking: false` under the server entry; otherwise populate `~/.ssh/known_hosts` with `ssh-keyscan` first. Each server also supports `command_timeout` (default `60` seconds), an inactivity (quiet-time) limit applied to SSH command and SFTP channel reads.
 
 Verify dependencies and SSH connectivity:
 

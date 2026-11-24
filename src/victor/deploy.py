@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import posixpath
@@ -10,13 +11,14 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+import paramiko
 from pydantic import BaseModel, Field
 
 from victor.build import BuildManifest, extract_preserved_ddns_records, reverse_subnets_for_cidr
 from victor.config import ServerConfig, VictorConfig
 from victor.inventory import inventory_dir_path, inventory_exists, load_inventory
 from victor.parsers.bind import parse_zone_file
-from victor.transport import ParamikoTransport, RemoteTransport
+from victor.transport import CommandResult, ParamikoTransport, RemoteTransport
 
 TransportFactory = Callable[[ServerConfig], RemoteTransport]
 ConfirmCallback = Callable[[list["FileDiff"]], bool]
@@ -381,6 +383,22 @@ def _run_smoke_checks(
     return checks
 
 
+def _safe_remote_run(
+    transport: RemoteTransport,
+    command: str,
+    *,
+    sudo: bool,
+    warnings: list[str],
+    context: str,
+) -> CommandResult | None:
+    """Run a remote command during rollback/cleanup without letting one failure abort the rest."""
+    try:
+        return transport.run(command, sudo=sudo)
+    except (OSError, paramiko.SSHException) as exc:
+        warnings.append(f"{context} error: {exc}")
+        return None
+
+
 def _rollback_server(
     *,
     transport: RemoteTransport,
@@ -401,83 +419,137 @@ def _rollback_server(
     if server_cfg.role == "primary":
         for zone in thawed_zones:
             if zone not in frozen_zones:
-                fr_res = transport.run(f"rndc freeze {shlex.quote(zone)}", sudo=True)
-                if fr_res.returncode == 0:
+                fr_res = _safe_remote_run(
+                    transport,
+                    f"rndc freeze {shlex.quote(zone)}",
+                    sudo=True,
+                    warnings=result.warnings,
+                    context=f"Rollback rndc freeze '{zone}'",
+                )
+                if fr_res is not None and fr_res.returncode == 0:
                     frozen_zones.append(zone)
                 else:
                     rollback_ok = False
-                    result.warnings.append(
-                        f"Rollback rndc freeze '{zone}' failed: {fr_res.stderr.strip()}"
-                    )
+                    if fr_res is not None:
+                        result.warnings.append(
+                            f"Rollback rndc freeze '{zone}' failed: {fr_res.stderr.strip()}"
+                        )
 
     for remote_path in backed_up_paths:
         backup_file = posixpath.join(backup_dir, remote_path.lstrip("/"))
         if server_cfg.role == "primary" and remote_path.endswith(".zone"):
             zone_origin = posixpath.basename(remote_path)[: -len(".zone")]
             deployed_ser = deployed_serials.get(zone_origin, 0)
-            if deployed_ser > 0 and transport.file_exists(backup_file):
-                raw_backup = transport.read_bytes(backup_file).decode("utf-8", errors="replace")
-                bumped = _bump_zone_soa_serial(
-                    raw_backup, origin=zone_origin, min_serial=deployed_ser + 1
-                )
-                if bumped != raw_backup:
-                    staged_restore = posixpath.join(stage_dir, "rollback", remote_path.lstrip("/"))
-                    transport.write_bytes(staged_restore, bumped.encode("utf-8"))
-                    cp_res = transport.run(
-                        f"cp {shlex.quote(staged_restore)} {shlex.quote(remote_path)}",
-                        sudo=True,
-                    )
-                    if cp_res.returncode != 0:
-                        rollback_ok = False
-                        result.warnings.append(
-                            f"Rollback restore failed for {remote_path}: {cp_res.stderr.strip()}"
+            if deployed_ser > 0:
+                try:
+                    if transport.file_exists(backup_file):
+                        raw_backup = transport.read_bytes(backup_file).decode(
+                            "utf-8", errors="replace"
                         )
-                    continue
+                        bumped = _bump_zone_soa_serial(
+                            raw_backup, origin=zone_origin, min_serial=deployed_ser + 1
+                        )
+                        if bumped != raw_backup:
+                            staged_restore = posixpath.join(
+                                stage_dir, "rollback", remote_path.lstrip("/")
+                            )
+                            transport.write_bytes(staged_restore, bumped.encode("utf-8"))
+                            cp_res = _safe_remote_run(
+                                transport,
+                                f"cp {shlex.quote(staged_restore)} {shlex.quote(remote_path)}",
+                                sudo=True,
+                                warnings=result.warnings,
+                                context=f"Rollback restore {remote_path}",
+                            )
+                            if cp_res is None or cp_res.returncode != 0:
+                                rollback_ok = False
+                                if cp_res is not None:
+                                    result.warnings.append(
+                                        f"Rollback restore failed for {remote_path}: "
+                                        f"{cp_res.stderr.strip()}"
+                                    )
+                            continue
+                except (OSError, paramiko.SSHException) as exc:
+                    rollback_ok = False
+                    result.warnings.append(
+                        f"Rollback serial-bump failed for {remote_path}: {exc}; falling back to cp."
+                    )
 
-        cp_res = transport.run(
+        cp_res = _safe_remote_run(
+            transport,
             f"cp -p {shlex.quote(backup_file)} {shlex.quote(remote_path)}",
             sudo=True,
+            warnings=result.warnings,
+            context=f"Rollback copy {remote_path}",
         )
-        if cp_res.returncode != 0:
+        if cp_res is None or cp_res.returncode != 0:
             rollback_ok = False
-            result.warnings.append(
-                f"Rollback copy failed for {remote_path}: {cp_res.stderr.strip()}"
-            )
+            if cp_res is not None:
+                result.warnings.append(
+                    f"Rollback copy failed for {remote_path}: {cp_res.stderr.strip()}"
+                )
 
     for created in created_paths:
-        rm_res = transport.run(f"rm -f {shlex.quote(created)}", sudo=True)
-        if rm_res.returncode != 0:
+        rm_res = _safe_remote_run(
+            transport,
+            f"rm -f {shlex.quote(created)}",
+            sudo=True,
+            warnings=result.warnings,
+            context=f"Rollback cleanup {created}",
+        )
+        if rm_res is None or rm_res.returncode != 0:
             rollback_ok = False
-            result.warnings.append(
-                f"Rollback cleanup failed for {created}: {rm_res.stderr.strip()}"
-            )
+            if rm_res is not None:
+                result.warnings.append(
+                    f"Rollback cleanup failed for {created}: {rm_res.stderr.strip()}"
+                )
 
     for zone in list(reversed(frozen_zones)):
-        th_res = transport.run(f"rndc thaw {shlex.quote(zone)}", sudo=True)
-        if th_res.returncode != 0:
+        th_res = _safe_remote_run(
+            transport,
+            f"rndc thaw {shlex.quote(zone)}",
+            sudo=True,
+            warnings=result.warnings,
+            context=f"Rollback rndc thaw '{zone}'",
+        )
+        if th_res is None or th_res.returncode != 0:
             rollback_ok = False
-            result.warnings.append(f"Rollback rndc thaw '{zone}' failed: {th_res.stderr.strip()}")
-    frozen_zones.clear()
+            if th_res is not None:
+                result.warnings.append(
+                    f"Rollback rndc thaw '{zone}' failed: {th_res.stderr.strip()}"
+                )
+        else:
+            frozen_zones.remove(zone)
 
-    n_res = transport.run(
+    n_res = _safe_remote_run(
+        transport,
         f"systemctl reload-or-restart {shlex.quote(server_cfg.paths.named_service)}",
         sudo=True,
+        warnings=result.warnings,
+        context=f"Rollback reload {server_cfg.paths.named_service}",
     )
-    if n_res.returncode != 0:
+    if n_res is None or n_res.returncode != 0:
         rollback_ok = False
-        result.warnings.append(
-            f"Rollback reload failed for {server_cfg.paths.named_service}: {n_res.stderr.strip()}"
-        )
+        if n_res is not None:
+            result.warnings.append(
+                f"Rollback reload failed for {server_cfg.paths.named_service}: "
+                f"{n_res.stderr.strip()}"
+            )
 
-    d_res = transport.run(
+    d_res = _safe_remote_run(
+        transport,
         f"systemctl restart {shlex.quote(server_cfg.paths.dhcpd_service)}",
         sudo=True,
+        warnings=result.warnings,
+        context=f"Rollback restart {server_cfg.paths.dhcpd_service}",
     )
-    if d_res.returncode != 0:
+    if d_res is None or d_res.returncode != 0:
         rollback_ok = False
-        result.warnings.append(
-            f"Rollback restart failed for {server_cfg.paths.dhcpd_service}: {d_res.stderr.strip()}"
-        )
+        if d_res is not None:
+            result.warnings.append(
+                f"Rollback restart failed for {server_cfg.paths.dhcpd_service}: "
+                f"{d_res.stderr.strip()}"
+            )
 
     result.rolled_back = rollback_ok
 
@@ -828,16 +900,29 @@ def deploy_workspace(
             if cleanup_tr is None:
                 continue
             for zone in reversed(frozen):
-                thaw_res = cleanup_tr.run(f"rndc thaw {shlex.quote(zone)}", sudo=True)
-                if thaw_res.returncode != 0:
+                cleanup_thaw_res = _safe_remote_run(
+                    cleanup_tr,
+                    f"rndc thaw {shlex.quote(zone)}",
+                    sudo=True,
+                    warnings=report.servers[srv_name].warnings,
+                    context=f"CRITICAL: Cleanup rndc thaw '{zone}'",
+                )
+                if cleanup_thaw_res is not None and cleanup_thaw_res.returncode != 0:
                     report.servers[srv_name].warnings.append(
                         f"CRITICAL: Failed to thaw zone '{zone}' in cleanup."
                     )
             cleanup_stage = stage_dirs.get(srv_name)
             if cleanup_stage:
-                cleanup_tr.run(f"rm -rf {shlex.quote(cleanup_stage)}", sudo=True)
+                _safe_remote_run(
+                    cleanup_tr,
+                    f"rm -rf {shlex.quote(cleanup_stage)}",
+                    sudo=True,
+                    warnings=report.servers[srv_name].warnings,
+                    context=f"Cleanup staging {cleanup_stage}",
+                )
 
         for cleanup_tr in transports.values():
-            cleanup_tr.close()
+            with contextlib.suppress(OSError, paramiko.SSHException):
+                cleanup_tr.close()
 
     return report

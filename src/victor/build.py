@@ -19,7 +19,7 @@ from jinja2 import Environment, PackageLoader
 from pydantic import BaseModel, Field
 
 from victor.audit import resolve_snapshot_id
-from victor.config import ServerConfig, VictorConfig
+from victor.config import SAFE_SERVER_NAME_RE, ServerConfig, VictorConfig
 from victor.inventory import (
     HostEntry,
     Inventory,
@@ -1077,7 +1077,7 @@ def build_configs(
                     old_manifest_path.read_text(encoding="utf-8")
                 )
                 for old_srv in {f.server for f in old_manifest.files}:
-                    if old_srv not in config.servers:
+                    if old_srv not in config.servers and SAFE_SERVER_NAME_RE.match(old_srv):
                         shutil.rmtree(target_dir / old_srv, ignore_errors=True)
             except ValueError:
                 pass

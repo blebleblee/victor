@@ -135,21 +135,31 @@ class ParamikoTransport:
             look_for_keys=True,
         )
         self._sftp = self._client.open_sftp()
+        sftp_chan = self._sftp.get_channel()
+        if sftp_chan is not None:
+            sftp_chan.settimeout(self._command_timeout)
 
     def run(self, command: str, *, sudo: bool = False) -> CommandResult:
-        """Execute a command over SSH, draining streams with a command timeout."""
+        """Execute a command over SSH, draining streams with an inactivity timeout."""
         full_cmd = _format_sudo_command(command) if (sudo and self._server.use_sudo) else command
         _, stdout_stream, stderr_stream = self._client.exec_command(
             full_cmd, timeout=self._command_timeout
         )
-        stdout_stream.channel.settimeout(self._command_timeout)
         # Drain stdout & stderr concurrently before recv_exit_status() to prevent SSH window hang.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        try:
             out_fut = pool.submit(stdout_stream.read)
             err_fut = pool.submit(stderr_stream.read)
             stdout_bytes = out_fut.result()
             stderr_bytes = err_fut.result()
-        returncode = stdout_stream.channel.recv_exit_status()
+            returncode = stdout_stream.channel.recv_exit_status()
+        except BaseException:
+            close_fn = getattr(stdout_stream.channel, "close", None)
+            if callable(close_fn):
+                close_fn()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
         stdout = stdout_bytes.decode("utf-8", errors="replace")
         stderr = stderr_bytes.decode("utf-8", errors="replace")
         return CommandResult(command=full_cmd, returncode=returncode, stdout=stdout, stderr=stderr)

@@ -19,7 +19,16 @@ def test_example_config_is_valid_sles15_template(tmp_path: Path) -> None:
     assert cfg.servers["primary"].paths.named_conf == "/etc/named.conf"
     assert cfg.servers["primary"].paths.dhcpd_conf == "/etc/dhcpd.conf"
     assert cfg.servers["primary"].paths.dhcpd_leases == "/var/lib/dhcp/db/dhcpd.leases"
+    assert cfg.servers["primary"].command_timeout == 60.0
     assert cfg.servers["secondary"].role == "secondary"
+
+
+@pytest.mark.parametrize("bad_name", [".", "..", "a/b", "host.name"])
+def test_rejects_unsafe_server_names(bad_name: str) -> None:
+    with pytest.raises(ValueError, match="Invalid server name"):
+        VictorConfig.model_validate(
+            {"servers": {bad_name: {"role": "primary", "host": "192.168.0.2"}}}
+        )
 
 
 def test_network_cidr_is_normalized() -> None:

@@ -485,3 +485,57 @@ def test_deploy_unvalidated_build_requires_explicit_flag_and_confirm_sees_splice
     )
     assert rep.succeeded is True
     assert any("live-client" in txt for txt in seen_diffs)
+
+
+def test_deploy_rollback_and_cleanup_continue_after_timeout(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+    transports: dict[str, FakeDeployTransport] = {}
+
+    class _TimeoutRollbackTransport(FakeDeployTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            # Fail smoke test on primary, then raise TimeoutError on primary's rollback rndc freeze
+            # and on lab.home.arpa cleanup thaw, verifying secondary still rolls back & others thaw.
+            if (
+                self.server.role == "primary"
+                and command == "rndc freeze home.arpa"
+                and any("systemctl restart" in c for c in self.commands)
+            ):
+                self.commands.append(f"TIMEOUT: {command}")
+                raise TimeoutError("timed out waiting on rndc freeze")
+            if (
+                self.server.role == "primary"
+                and command == "rndc thaw lab.home.arpa"
+                and any("TIMEOUT:" in c for c in self.commands)
+            ):
+                self.commands.append(f"TIMEOUT: {command}")
+                raise TimeoutError("timed out waiting on rndc thaw")
+            return super().run(command, sudo=sudo)
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        tr = _TimeoutRollbackTransport(
+            srv,
+            files={
+                "/etc/named.conf": b"// original named\n",
+                "/etc/dhcpd.conf": b"# original dhcpd\n",
+            },
+            fail_smoke_dig=(srv.role == "primary"),
+        )
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        auto_approve=True,
+        transport_factory=factory,
+    )
+
+    assert report.succeeded is False
+    # Primary rollback timed out (rolled_back=False), yet secondary STILL rolled back
+    assert report.servers["secondary"].rolled_back is True
+    assert transports["secondary"].files["/etc/named.conf"] == b"// original named\n"
+    assert transports["primary"].files["/etc/named.conf"] == b"// original named\n"
+    # Other frozen zones on primary still got thawed despite lab.home.arpa thaw timing out
+    assert any("rndc thaw home.arpa" in c for c in transports["primary"].commands)
+    assert any("timed out" in w for w in report.servers["primary"].warnings)
+    assert transports["primary"].closed and transports["secondary"].closed

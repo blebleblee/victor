@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from pathlib import Path
 from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
+
+SAFE_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class ServerPaths(BaseModel):
@@ -43,7 +46,7 @@ class ServerConfig(BaseModel):
     command_timeout: float = Field(
         default=60.0,
         ge=1.0,
-        description="Timeout in seconds for individual remote SSH commands",
+        description="Inactivity timeout in seconds for SSH/SFTP channel reads",
     )
     adguard_host: str = Field(default="127.0.0.1")
     adguard_port: int = Field(default=5353, ge=1, le=65535)
@@ -87,9 +90,14 @@ class VictorConfig(BaseModel):
     @field_validator("servers")
     @classmethod
     def validate_servers(cls, value: dict[str, ServerConfig]) -> dict[str, ServerConfig]:
-        """Ensure at least one server and at most one primary role are configured."""
+        """Ensure safe server names, at least one server, and at most one primary role."""
         if not value:
             raise ValueError("At least one server must be configured under 'servers'.")
+        for name in value:
+            if not SAFE_SERVER_NAME_RE.match(name):
+                raise ValueError(
+                    f"Invalid server name '{name}'; use only letters, digits, '-' or '_'."
+                )
         primaries = [name for name, cfg in value.items() if cfg.role == "primary"]
         if len(primaries) > 1:
             raise ValueError(f"Expected at most one primary server, found: {primaries}")
@@ -131,6 +139,8 @@ servers:
     port: 22
     user: root
     use_sudo: false
+    strict_host_key_checking: true
+    command_timeout: 60
     adguard_host: 127.0.0.1
     adguard_port: 5353
     paths:
@@ -149,6 +159,8 @@ servers:
     port: 22
     user: root
     use_sudo: false
+    strict_host_key_checking: true
+    command_timeout: 60
     adguard_host: 127.0.0.1
     adguard_port: 5353
 """

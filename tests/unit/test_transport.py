@@ -28,17 +28,21 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
 
     events: list[str] = []
     timeouts_seen: list[float | None] = []
+    sftp_timeouts: list[float | None] = []
 
     class _FakeChannel:
         def __init__(self, rc: int) -> None:
             self._rc = rc
 
         def settimeout(self, timeout: float | None) -> None:
-            timeouts_seen.append(timeout)
+            sftp_timeouts.append(timeout)
 
         def recv_exit_status(self) -> int:
             events.append("recv_exit_status")
             return self._rc
+
+        def close(self) -> None:
+            events.append("channel.close")
 
     class _FakeStream:
         def __init__(self, payload: bytes, rc: int = 0) -> None:
@@ -50,6 +54,9 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
             return self._payload
 
     class _FakeSftp:
+        def get_channel(self) -> _FakeChannel:
+            return _FakeChannel(0)
+
         def stat(self, path: str) -> Any:
             raise PermissionError("EACCES")
 
@@ -110,4 +117,5 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
     # Verify streams are drained BEFORE recv_exit_status() (prevents SSH window hang, N5)
     assert events[:3] == ["stream.read", "stream.read", "recv_exit_status"]
     assert all(t == 42.0 for t in timeouts_seen)
+    assert sftp_timeouts == [42.0]
     tr.close()
