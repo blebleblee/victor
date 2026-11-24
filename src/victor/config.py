@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 from typing import Literal
 
@@ -27,6 +28,10 @@ class ServerConfig(BaseModel):
 
     role: Literal["primary", "secondary"]
     host: str = Field(description="Hostname, IP, or ~/.ssh/config alias")
+    ip: ipaddress.IPv4Address | None = Field(
+        default=None,
+        description="Optional explicit LAN IPv4 when host is an SSH alias",
+    )
     port: int = Field(default=22, ge=1, le=65535)
     user: str | None = Field(default=None, description="SSH user; falls back to ~/.ssh/config")
     key_path: Path | None = Field(default=None, description="Optional explicit SSH private key")

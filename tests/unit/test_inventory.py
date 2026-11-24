@@ -1,0 +1,217 @@
+"""Unit tests for YAML inventory schema, /23 room allocator, and host lifecycle."""
+
+from __future__ import annotations
+
+import ipaddress
+from pathlib import Path
+
+import pytest
+
+from victor.allocator import (
+    AllocationError,
+    add_room,
+    compute_room_utilization,
+    compute_subnet_summary,
+    detect_room_overlaps,
+    resize_room,
+    suggest_next_ip,
+)
+from victor.hosts import (
+    HostOperationError,
+    add_host,
+    assign_host,
+    promote_host,
+    retire_host,
+)
+from victor.inventory import (
+    DhcpServiceSettings,
+    DynamicPoolDef,
+    HostEntry,
+    Inventory,
+    NetworkInventory,
+    RoomDef,
+    load_inventory,
+    save_inventory,
+    validate_inventory_policies,
+)
+
+
+def _sample_inventory() -> Inventory:
+    return Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            gateway=ipaddress.IPv4Address("192.168.0.1"),
+            dns_servers=[ipaddress.IPv4Address("192.168.0.2")],
+            dhcp=DhcpServiceSettings(
+                dynamic_pools=[
+                    DynamicPoolDef(
+                        start=ipaddress.IPv4Address("192.168.1.100"),
+                        end=ipaddress.IPv4Address("192.168.1.200"),
+                    )
+                ]
+            ),
+        ),
+        rooms={
+            "office": RoomDef(
+                description="Office desk devices",
+                start_ip=ipaddress.IPv4Address("192.168.0.20"),
+                end_ip=ipaddress.IPv4Address("192.168.0.22"),
+                allow_overflow=True,
+                default_zone="main",
+            ),
+            "lab": RoomDef(
+                description="Homelab rack",
+                start_ip=ipaddress.IPv4Address("192.168.0.50"),
+                end_ip=ipaddress.IPv4Address("192.168.0.51"),
+                allow_overflow=False,
+                default_zone="lab",
+            ),
+        },
+        hosts=[
+            HostEntry(
+                hostname="workstation",
+                zone="main",
+                ip=ipaddress.IPv4Address("192.168.0.20"),
+                mac="aa:bb:cc:dd:ee:01",
+                mode="reserved",
+                status="active",
+                room="office",
+            ),
+        ],
+    )
+
+
+def test_save_and_load_inventory_roundtrip(tmp_path: Path) -> None:
+    inv = _sample_inventory()
+    save_inventory(inv, tmp_path)
+    assert (tmp_path / "network.yaml").is_file()
+    assert (tmp_path / "rooms.yaml").is_file()
+    assert (tmp_path / "hosts.yaml").is_file()
+
+    reloaded = load_inventory(tmp_path)
+    assert reloaded.network.subnet_cidr == "192.168.0.0/23"
+    assert reloaded.rooms["office"].start_ip == ipaddress.IPv4Address("192.168.0.20")
+    assert reloaded.hosts[0].mac == "aa:bb:cc:dd:ee:01"
+
+
+def test_inventory_rejects_duplicate_ip_mac_and_hostname() -> None:
+    inv = _sample_inventory()
+    with pytest.raises(ValueError, match="Duplicate IP"):
+        Inventory(
+            network=inv.network,
+            rooms=inv.rooms,
+            hosts=[
+                inv.hosts[0],
+                HostEntry(
+                    hostname="dup-ip",
+                    ip=ipaddress.IPv4Address("192.168.0.20"),
+                    mac="aa:bb:cc:dd:ee:02",
+                ),
+            ],
+        )
+
+    with pytest.raises(ValueError, match="Duplicate MAC"):
+        Inventory(
+            network=inv.network,
+            rooms=inv.rooms,
+            hosts=[
+                inv.hosts[0],
+                HostEntry(
+                    hostname="dup-mac",
+                    ip=ipaddress.IPv4Address("192.168.0.21"),
+                    mac="AA-BB-CC-DD-EE-01",
+                ),
+            ],
+        )
+
+
+def test_room_allocator_next_ip_overflow_and_no_overflow() -> None:
+    inv = _sample_inventory()
+    # Office has .20 (used), .21, .22
+    r1 = add_host(inv, hostname="dock", mac="aa:bb:cc:dd:ee:02", room="office")
+    assert r1.host.ip == ipaddress.IPv4Address("192.168.0.21")
+    assert r1.overflow is False
+
+    r2 = add_host(inv, hostname="printer", mac="aa:bb:cc:dd:ee:03", room="office")
+    assert r2.host.ip == ipaddress.IPv4Address("192.168.0.22")
+    assert r2.overflow is False
+
+    # Now office is full -> overflows into unclaimed /23 space (skipping .1/.2 and lab .50-.51)
+    r3 = add_host(inv, hostname="scanner", mac="aa:bb:cc:dd:ee:04", room="office")
+    assert r3.overflow is True
+    assert r3.host.ip == ipaddress.IPv4Address("192.168.0.3")
+    assert r3.warnings
+
+    # Lab allows no overflow: .50 and .51 succeed, third fails.
+    add_host(inv, hostname="node1", mac="aa:bb:cc:dd:ee:10", room="lab")
+    add_host(inv, hostname="node2", mac="aa:bb:cc:dd:ee:11", room="lab")
+    with pytest.raises(AllocationError, match="overflow is disabled"):
+        suggest_next_ip(inv, room_id="lab")
+
+
+def test_room_overlap_and_resize_warnings() -> None:
+    inv = _sample_inventory()
+    with pytest.raises(AllocationError, match="overlaps"):
+        add_room(
+            inv,
+            room_id="bad",
+            start_ip=ipaddress.IPv4Address("192.168.0.21"),
+            end_ip=ipaddress.IPv4Address("192.168.0.30"),
+        )
+
+    # Shrinking office to .21-.22 makes .20 overflow
+    warnings = resize_room(
+        inv,
+        room_id="office",
+        start_ip=ipaddress.IPv4Address("192.168.0.21"),
+        end_ip=ipaddress.IPv4Address("192.168.0.22"),
+    )
+    assert any("workstation" in w for w in warnings)
+    assert detect_room_overlaps(inv) == []
+
+    stats = {s.room_id: s for s in compute_room_utilization(inv)}
+    assert stats["office"].overflow_hosts == 1
+
+    summary = compute_subnet_summary(inv)
+    assert summary.usable_ips == 510
+    assert summary.dynamic_pool_ips == 101
+
+    issues = validate_inventory_policies(inv)
+    assert any(i.code == "host.room_overflow" for i in issues)
+
+
+def test_host_promote_assign_and_retire_lifecycle() -> None:
+    inv = _sample_inventory()
+    # Add pending dynamic host sitting inside dynamic pool
+    pending = add_host(
+        inv,
+        hostname="tablet",
+        mac="aa:bb:cc:dd:ee:55",
+        ip=ipaddress.IPv4Address("192.168.1.120"),
+        mode="dynamic",
+        status="pending",
+    )
+    assert pending.host.status == "pending"
+
+    # Promoting to reserved in office moves IP out of dynamic pool into office block (.21)
+    promoted = promote_host(inv, hostname="tablet", room="office", mode="reserved")
+    assert promoted.host.status == "active"
+    assert promoted.host.ip == ipaddress.IPv4Address("192.168.0.21")
+
+    # Retiring releases .21 for reuse without deleting the host record
+    retired = retire_host(inv, hostname="tablet")
+    assert retired.status == "retired"
+    assert retired.ip is None
+    assert any(h.hostname == "tablet" and h.status == "retired" for h in inv.hosts)
+
+    # Next assignment in office reuses .21
+    reused = assign_host(inv, hostname="workstation", room="office", auto_ip=True)
+    assert reused.host.ip == ipaddress.IPv4Address("192.168.0.21")
+
+    # Reject pool overlap on explicit assign
+    with pytest.raises(HostOperationError, match="dynamic DHCP pool"):
+        assign_host(
+            inv,
+            hostname="workstation",
+            ip=ipaddress.IPv4Address("192.168.1.150"),
+        )

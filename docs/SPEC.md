@@ -67,11 +67,11 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 
 ## 5. Vertical Slice Delivery Plan
 
-1. **Slice 0 (Current):** Repo setup, Spec, ADRs, CLI skeleton, `ruff` + `mypy` + `pytest` + CI pipeline.
-2. **Slice 1:** `victor.yaml` config schema + SSH transport abstraction + `victor pull` + Git snapshot storage.
-3. **Slice 2:** BIND9 & ISC DHCP parsers + `victor audit` (service wiring + syntax + failover parity checks).
-4. **Slice 3:** YAML inventory schema + `victor import` + `victor room` & `victor host` (`/23` soft room allocator).
-5. **Slice 4:** `victor discover` multi-source reconciliation (`leases` + `ip neigh` + optional scan).
-6. **Slice 5:** Jinja2 config generators (`victor build`) + Dockerized `bind9` / `isc-dhcp-server` integration tests.
-7. **Slice 6:** `victor deploy` atomic SSH upload, `rndc freeze/thaw`, smoke tests, and automatic rollback.
-8. **Slice 7:** Hardening, GitHub release packaging, user guide, and troubleshooting runbook.
+1. **Slice 0 (Done):** Repo setup, Spec, ADRs, CLI skeleton, `ruff` + `mypy` + `pytest` + CI pipeline.
+2. **Slice 1 (Done):** `victor.yaml` config schema + SSH transport abstraction + `victor pull` + Git snapshot storage.
+3. **Slice 2 (Done):** BIND9 & ISC DHCP parsers + `victor audit` (service wiring + syntax + failover parity checks).
+4. **Slice 3 (Done):** YAML inventory schema + `victor import` + `victor room` & `victor host` (`/23` soft room allocator).
+5. **Slice 4 (Done):** `victor discover` multi-source reconciliation (`leases` + `ip neigh` + optional scan).
+6. **Slice 5 (Done):** Jinja2 config generators (`victor build`) + Dockerized `bind9` / `isc-dhcp-server` integration tests.
+7. **Slice 6 (Done):** `victor deploy` atomic SSH upload, `rndc freeze/thaw`, smoke tests, and automatic rollback.
+8. **Slice 7 (Done):** Hardening, GitHub release packaging, user guide, and troubleshooting runbook.

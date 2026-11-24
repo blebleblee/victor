@@ -1,0 +1,189 @@
+"""Unit tests for BIND9 and ISC DHCP parsers."""
+
+from __future__ import annotations
+
+from victor.parsers.bind import parse_named_conf, parse_zone_file
+from victor.parsers.dhcpd import normalize_mac, parse_dhcpd_conf, parse_dhcpd_leases
+
+
+def test_parse_named_conf_with_includes_and_views() -> None:
+    root_conf = """
+    // SLES 15 named.conf
+    options {
+        directory "/var/lib/named";
+        forwarders { 127.0.0.1 port 5353; };
+        forward only;
+        allow-transfer { 192.168.0.3; };
+        also-notify { 192.168.0.3; };
+        dnssec-validation auto;
+    };
+    # Include zones and missing optional file
+    include "/etc/named.d/zones.conf";
+    include "/etc/named.conf.include";
+    """
+    zones_conf = """
+    /* Primary zones */
+    key "dhcp-key" {
+        algorithm hmac-sha256;
+        secret "dGVzdA==";
+    };
+    zone "home.arpa" IN {
+        type master;
+        file "master/home.arpa.zone";
+        allow-update { key "dhcp-key"; };
+    };
+    view "internal" {
+        zone "lab.home.arpa" {
+            type primary;
+            file "master/lab.home.arpa.zone";
+            allow-update { key "dhcp-key"; };
+        };
+    };
+    """
+
+    def loader(path: str) -> str | None:
+        if path == "/etc/named.d/zones.conf":
+            return zones_conf
+        return None
+
+    parsed = parse_named_conf(root_conf, file_loader=loader)
+    assert parsed.directory == "/var/lib/named"
+    assert parsed.forward_mode == "only"
+    assert len(parsed.forwarders) == 1
+    assert parsed.forwarders[0].address == "127.0.0.1"
+    assert parsed.forwarders[0].port == 5353
+    assert parsed.allow_transfer == ["192.168.0.3"]
+    assert parsed.also_notify == ["192.168.0.3"]
+    assert parsed.keys == ["dhcp-key"]
+    assert parsed.included_files == ["/etc/named.d/zones.conf"]
+    assert parsed.missing_includes == ["/etc/named.conf.include"]
+    assert parsed.zones["home.arpa"].zone_type == "master"
+    assert parsed.zones["home.arpa"].allow_update == ["key:dhcp-key"]
+    assert parsed.zones["lab.home.arpa"].zone_type == "master"
+
+
+def test_parse_zone_file_multiline_soa_and_inherited_owners() -> None:
+    zone_text = """
+$ORIGIN home.arpa.
+$TTL 1D
+@   IN SOA  ns1.home.arpa. hostmaster.home.arpa. (
+                2026112401 ; serial
+                3H         ; refresh
+                15M        ; retry
+                1W         ; expire
+                1D )       ; minimum
+    IN NS   ns1.home.arpa.
+    IN NS   ns2.home.arpa.
+
+ns1     IN A    192.168.0.2
+ns2     A       192.168.0.3
+laptop  300 IN A 192.168.0.50
+        IN DHCID ( AAABBBCCC )
+note    IN TXT  "hello; world" ; trailing comment
+"""
+    parsed = parse_zone_file(zone_text, origin="home.arpa")
+    assert parsed.default_ttl == "1D"
+    assert parsed.soa is not None
+    assert parsed.soa.serial == 2026112401
+    assert parsed.soa.mname == "ns1.home.arpa."
+
+    ns_records = [r for r in parsed.records if r.rtype == "NS"]
+    assert len(ns_records) == 2
+    assert all(r.fqdn == "home.arpa" for r in ns_records)
+
+    laptop_records = [r for r in parsed.records if r.fqdn == "laptop.home.arpa"]
+    assert [r.rtype for r in laptop_records] == ["A", "DHCID"]
+    assert laptop_records[0].ttl == "300"
+    assert laptop_records[0].rdata == "192.168.0.50"
+
+    txt_rec = next(r for r in parsed.records if r.rtype == "TXT")
+    assert txt_rec.rdata == '"hello; world"'
+
+
+def test_parse_dhcpd_conf_and_leases() -> None:
+    dhcpd_conf = """
+    authoritative;
+    ddns-update-style interim;
+    ddns-updates on;
+    option domain-name "home.arpa";
+    option domain-name-servers 192.168.0.2, 192.168.0.3;
+
+    failover peer "homelab-dhcp" {
+        primary;
+        address 192.168.0.2;
+        port 647;
+        peer address 192.168.0.3;
+        peer port 647;
+        max-response-delay 60;
+        max-unacked-updates 10;
+        load balance max seconds 3;
+        mclt 1800;
+        split 128;
+    }
+
+    subnet 192.168.0.0 netmask 255.255.254.0 {
+        option routers 192.168.0.1;
+        pool {
+            failover peer "homelab-dhcp";
+            range 192.168.0.100 192.168.0.250;
+        }
+    }
+
+    include "/etc/dhcpd.d/static.conf";
+
+    zone home.arpa. {
+        primary 192.168.0.2;
+        key dhcp-key;
+    }
+    """
+    static_conf = """
+    group {
+        host nas {
+            hardware ethernet AA-BB-CC-DD-EE-01;
+            fixed-address 192.168.0.10;
+            option host-name "nas";
+        }
+    }
+    """
+
+    parsed = parse_dhcpd_conf(
+        dhcpd_conf,
+        file_loader=lambda p: static_conf if p == "/etc/dhcpd.d/static.conf" else None,
+    )
+    assert parsed.authoritative is True
+    assert parsed.ddns_update_style == "interim"
+    assert parsed.domain_name == "home.arpa"
+    assert parsed.domain_name_servers == ["192.168.0.2", "192.168.0.3"]
+    assert "homelab-dhcp" in parsed.failover_peers
+    peer = parsed.failover_peers["homelab-dhcp"]
+    assert peer.role == "primary"
+    assert peer.mclt == 1800
+    assert peer.split == 128
+    assert len(parsed.subnets) == 1
+    assert parsed.subnets[0].cidr == "192.168.0.0/23"
+    assert parsed.subnets[0].pools[0].ranges == [("192.168.0.100", "192.168.0.250")]
+    assert len(parsed.hosts) == 1
+    assert parsed.hosts[0].mac == "aa:bb:cc:dd:ee:01"
+    assert parsed.hosts[0].fixed_addresses == ["192.168.0.10"]
+    assert parsed.zones[0].zone == "home.arpa"
+
+    leases_text = """
+    lease 192.168.0.120 {
+        starts 2 2026/11/24 08:00:00;
+        ends 2 2026/11/24 12:00:00;
+        binding state active;
+        hardware ethernet aa:bb:cc:dd:ee:99;
+        client-hostname "old-phone";
+    }
+    lease 192.168.0.120 {
+        starts 2 2026/11/24 12:00:00;
+        ends 2 2026/11/24 20:00:00;
+        binding state free;
+        hardware ethernet aa:bb:cc:dd:ee:99;
+        client-hostname "phone";
+    }
+    """
+    leases = parse_dhcpd_leases(leases_text)
+    assert leases["192.168.0.120"].binding_state == "free"
+    assert leases["192.168.0.120"].client_hostname == "phone"
+    assert normalize_mac("A-B-C-D-E-F") == "0a:0b:0c:0d:0e:0f"

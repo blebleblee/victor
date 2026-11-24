@@ -1,0 +1,234 @@
+"""Unit tests for multi-source LAN discovery and reconciliation."""
+
+from __future__ import annotations
+
+import ipaddress
+from datetime import UTC, datetime
+from pathlib import Path
+
+from victor.config import VictorConfig
+from victor.discovery import (
+    DiscoveredDevice,
+    discover_workspace,
+    parse_ip_neigh_json,
+    parse_ip_neigh_text,
+    parse_nmap_xml,
+    reconcile_discovery,
+)
+from victor.inventory import (
+    DhcpServiceSettings,
+    DynamicPoolDef,
+    HostEntry,
+    Inventory,
+    NetworkInventory,
+    RoomDef,
+    load_inventory,
+    save_inventory,
+)
+
+
+def _sample_inventory() -> Inventory:
+    return Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            dhcp=DhcpServiceSettings(
+                dynamic_pools=[
+                    DynamicPoolDef(
+                        start=ipaddress.IPv4Address("192.168.1.100"),
+                        end=ipaddress.IPv4Address("192.168.1.200"),
+                    )
+                ]
+            ),
+        ),
+        rooms={
+            "office": RoomDef(
+                start_ip=ipaddress.IPv4Address("192.168.0.20"),
+                end_ip=ipaddress.IPv4Address("192.168.0.40"),
+            )
+        },
+        hosts=[
+            HostEntry(
+                hostname="nas",
+                ip=ipaddress.IPv4Address("192.168.0.10"),
+                mac="aa:bb:cc:dd:ee:10",
+                mode="reserved",
+                status="active",
+            ),
+            HostEntry(
+                hostname="workstation",
+                ip=ipaddress.IPv4Address("192.168.0.20"),
+                mac="aa:bb:cc:dd:ee:20",
+                mode="reserved",
+                status="offline",
+                room="office",
+            ),
+            HostEntry(
+                hostname="server-static",
+                ip=ipaddress.IPv4Address("192.168.0.5"),
+                mode="static",
+                status="active",
+            ),
+            HostEntry(
+                hostname="old-switch",
+                mac="aa:bb:cc:dd:ee:99",
+                mode="reserved",
+                status="retired",
+            ),
+        ],
+    )
+
+
+def test_parse_ip_neigh_json_text_and_nmap_xml() -> None:
+    subnet = ipaddress.IPv4Network("192.168.0.0/23")
+
+    json_payload = """[
+        {"dst": "192.168.0.10", "lladdr": "aa:bb:cc:dd:ee:10", "state": ["REACHABLE"]},
+        {"dst": "192.168.0.99", "state": ["FAILED"]},
+        {"dst": "fe80::1", "lladdr": "aa:bb:cc:dd:ee:10", "state": ["REACHABLE"]}
+    ]"""
+    j_obs = parse_ip_neigh_json(json_payload, subnet=subnet)
+    assert len(j_obs) == 1
+    assert j_obs[0].ip == ipaddress.IPv4Address("192.168.0.10")
+
+    txt_payload = """
+192.168.0.20 dev eth0 lladdr AA:BB:CC:DD:EE:20 STALE
+192.168.0.30 dev eth0  INCOMPLETE
+10.0.0.1 dev eth0 lladdr 11:22:33:44:55:66 REACHABLE
+"""
+    t_obs = parse_ip_neigh_text(txt_payload, subnet=subnet)
+    assert len(t_obs) == 1
+    assert t_obs[0].mac == "aa:bb:cc:dd:ee:20"
+
+    nmap_xml = """<?xml version="1.0"?>
+<nmaprun>
+  <host>
+    <status state="up"/>
+    <address addr="192.168.1.120" addrtype="ipv4"/>
+    <address addr="AA:BB:CC:DD:EE:55" addrtype="mac"/>
+    <hostnames><hostname name="phone.home.arpa"/></hostnames>
+  </host>
+  <host>
+    <status state="down"/>
+    <address addr="192.168.1.121" addrtype="ipv4"/>
+  </host>
+</nmaprun>"""
+    n_obs = parse_nmap_xml(nmap_xml, subnet=subnet)
+    assert len(n_obs) == 1
+    assert n_obs[0].hostname_hint == "phone.home.arpa"
+    assert n_obs[0].mac == "aa:bb:cc:dd:ee:55"
+
+
+def test_reconcile_discovery_lifecycle_and_safety() -> None:
+    inv = _sample_inventory()
+    now = datetime(2026, 11, 24, 18, 50, 0, tzinfo=UTC)
+
+    observations = [
+        # offline workstation comes back online
+        DiscoveredDevice(
+            ip=ipaddress.IPv4Address("192.168.0.20"),
+            mac="aa:bb:cc:dd:ee:20",
+            sources=["neigh:primary"],
+        ),
+        # static host without MAC learns its MAC
+        DiscoveredDevice(
+            ip=ipaddress.IPv4Address("192.168.0.5"),
+            mac="aa:bb:cc:dd:ee:05",
+            sources=["neigh:primary"],
+        ),
+        # retired device reappears -> must NOT auto-reactivate
+        DiscoveredDevice(
+            ip=ipaddress.IPv4Address("192.168.1.150"),
+            mac="aa:bb:cc:dd:ee:99",
+            sources=["lease:primary"],
+        ),
+        # brand new unknown device -> added as pending
+        DiscoveredDevice(
+            ip=ipaddress.IPv4Address("192.168.1.120"),
+            mac="aa:bb:cc:dd:ee:77",
+            hostname_hint="Smart-TV.local",
+            sources=["lease:primary", "neigh:primary"],
+        ),
+        # note: `nas` is NOT in observations -> marked offline, never deleted!
+    ]
+
+    report = reconcile_discovery(
+        inv,
+        observations,
+        snapshot_id="20261124T185000Z",
+        now=now,
+    )
+
+    by_name = {h.hostname: h for h in inv.hosts}
+    assert by_name["workstation"].status == "active"
+    assert by_name["server-static"].mac == "aa:bb:cc:dd:ee:05"
+    assert by_name["old-switch"].status == "retired"
+    assert by_name["nas"].status == "offline"
+    assert by_name["nas"].ip == ipaddress.IPv4Address("192.168.0.10")
+    assert by_name["smart-tv"].status == "pending"
+    assert by_name["smart-tv"].mode == "dynamic"
+
+    counts = report.summary_counts
+    assert counts["reactivated"] == 1
+    assert counts["enriched_mac"] == 1
+    assert counts["retired_seen"] == 1
+    assert counts["new_pending"] == 1
+    assert counts["marked_offline"] == 1
+
+
+def test_discover_workspace_reads_snapshot_and_respects_dry_run(tmp_path: Path) -> None:
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {"subnet_cidr": "192.168.0.0/23"},
+            "servers": {"primary": {"role": "primary", "host": "192.168.0.2"}},
+        }
+    )
+    save_inventory(_sample_inventory(), tmp_path / "inventory")
+
+    snap_id = "20261124T185000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+
+    files = snaps / snap_id / "primary" / "files" / "var" / "lib" / "dhcp" / "db"
+    files.mkdir(parents=True)
+    (files / "dhcpd.leases").write_text(
+        """
+        lease 192.168.1.130 {
+            starts 2 2026/11/24 18:00:00;
+            ends 2 2026/11/24 22:00:00;
+            binding state active;
+            hardware ethernet aa:bb:cc:dd:ee:88;
+            client-hostname "guest-laptop";
+        }
+        """,
+        encoding="utf-8",
+    )
+    diag = snaps / snap_id / "primary" / "diagnostics"
+    diag.mkdir(parents=True)
+    (diag / "neighbors.json").write_text(
+        '[{"dst": "192.168.0.10", "lladdr": "aa:bb:cc:dd:ee:10", "state": ["REACHABLE"]}]',
+        encoding="utf-8",
+    )
+
+    dry = discover_workspace(cfg, base_dir=tmp_path, dry_run=True)
+    assert dry.summary_counts["new_pending"] == 1
+    assert not any(
+        h.hostname == "guest-laptop" for h in load_inventory(tmp_path / "inventory").hosts
+    )
+
+    applied = discover_workspace(
+        cfg,
+        base_dir=tmp_path,
+        scan=True,
+        scanner=lambda _: [
+            DiscoveredDevice(
+                ip=ipaddress.IPv4Address("192.168.0.35"),
+                mac="aa:bb:cc:dd:ee:35",
+                sources=["nmap"],
+            )
+        ],
+    )
+    assert applied.summary_counts["new_pending"] == 2
+    hosts = {h.hostname: h for h in load_inventory(tmp_path / "inventory").hosts}
+    assert hosts["guest-laptop"].status == "pending"
+    assert hosts["unknown-ddee35"].room == "office"

@@ -5,6 +5,18 @@ description = "Victor the Cleaner — DevOps-grade CLI for auditing, reconciling
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+keywords = ["bind9", "dhcp", "dns", "gitops", "homelab", "sles15"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Networking",
+    "Topic :: System :: Systems Administration",
+]
 dependencies = [
     "jinja2>=3.1.4",
     "paramiko>=3.5.0",

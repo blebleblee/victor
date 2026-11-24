@@ -56,6 +56,9 @@ class FakeTransport(RemoteTransport):
             raise OSError("Simulated SFTP permission error")
         return self.files[remote_path]
 
+    def write_bytes(self, remote_path: str, data: bytes) -> None:
+        self.files[remote_path] = data
+
     def list_files_recursive(self, remote_dir: str) -> list[str]:
         return list(self.dirs.get(remote_dir, []))
 

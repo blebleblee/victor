@@ -1,0 +1,480 @@
+"""Bootstrap and merge YAML inventory from a pulled BIND9 + ISC DHCP snapshot."""
+
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from victor.allocator import find_room_for_ip
+from victor.audit import resolve_snapshot_id
+from victor.config import VictorConfig
+from victor.inventory import (
+    HOSTNAME_RE,
+    DhcpServiceSettings,
+    DynamicPoolDef,
+    HostEntry,
+    Inventory,
+    NetworkInventory,
+    ZoneExtraRecord,
+    ZoneKind,
+    ZoneSettings,
+    inventory_dir_path,
+    inventory_exists,
+    load_inventory,
+    save_inventory,
+    validate_inventory_policies,
+)
+from victor.parsers.bind import (
+    BindZoneFile,
+    make_snapshot_file_loader,
+    parse_named_conf,
+    parse_zone_file,
+    resolve_bind_zone_path,
+)
+from victor.parsers.dhcpd import DhcpConfig, parse_dhcpd_conf
+
+
+@dataclass
+class ImportResult:
+    """Summary of an `inventory/` import or merge operation."""
+
+    snapshot_id: str
+    inventory_dir: Path
+    reserved_hosts: int = 0
+    static_hosts: int = 0
+    merged_existing_hosts: int = 0
+    skipped_ddns_records: int = 0
+    extra_records: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+
+def _normalize_label(raw: str, domain: str) -> str | None:
+    candidate = raw.strip().lower().rstrip(".")
+    suffix = f".{domain.lower()}"
+    if candidate.endswith(suffix):
+        candidate = candidate[: -len(suffix)]
+    candidate = candidate.replace("_", "-")
+    candidate = re.sub(r"[^a-z0-9-]", "", candidate).strip("-")
+    if not candidate or not HOSTNAME_RE.match(candidate):
+        return None
+    return candidate
+
+
+def _pick_source_server(config: VictorConfig) -> str:
+    for name, srv in config.servers.items():
+        if srv.role == "primary":
+            return name
+    return next(iter(config.servers))
+
+
+def _build_zone_settings(
+    *,
+    domain: str,
+    zone_file: BindZoneFile | None,
+    ddns_enabled: bool,
+) -> ZoneSettings:
+    if zone_file is None:
+        return ZoneSettings(
+            name=domain,
+            primary_ns=f"ns1.{domain}.",
+            admin_email=f"hostmaster.{domain}.",
+            serial=1,
+            nameservers=[f"ns1.{domain}."],
+            ddns_enabled=ddns_enabled,
+        )
+
+    nameservers = [r.rdata.strip() for r in zone_file.records if r.rtype == "NS"]
+    return ZoneSettings(
+        name=domain,
+        ttl=zone_file.default_ttl or "1D",
+        primary_ns=zone_file.soa.mname if zone_file.soa else f"ns1.{domain}.",
+        admin_email=zone_file.soa.rname if zone_file.soa else f"hostmaster.{domain}.",
+        serial=zone_file.soa.serial if zone_file.soa else 1,
+        nameservers=nameservers,
+        ddns_enabled=ddns_enabled,
+    )
+
+
+def import_snapshot_to_inventory(
+    config: VictorConfig,
+    *,
+    base_dir: Path,
+    snapshot_id: str | None = None,
+    force: bool = False,
+    merge: bool = False,
+) -> ImportResult:
+    """Parse the pulled primary snapshot into schema-validated `inventory/*.yaml`."""
+    inv_dir = inventory_dir_path(config, base_dir)
+    if inventory_exists(inv_dir) and not force and not merge:
+        raise FileExistsError(
+            f"Inventory already exists at {inv_dir}. "
+            "Pass --merge to add new hosts or --force to overwrite."
+        )
+
+    resolved_id = resolve_snapshot_id(base_dir, config, snapshot_id)
+    source_server = _pick_source_server(config)
+    server_cfg = config.servers[source_server]
+    files_root = base_dir / config.workspace.snapshots_dir / resolved_id / source_server / "files"
+    if not files_root.is_dir():
+        raise FileNotFoundError(
+            f"Snapshot '{resolved_id}' does not contain files for '{source_server}'."
+        )
+
+    loader = make_snapshot_file_loader(files_root)
+    result = ImportResult(snapshot_id=resolved_id, inventory_dir=inv_dir)
+
+    named_text = loader(server_cfg.paths.named_conf)
+    named_cfg = (
+        parse_named_conf(named_text, source_path=server_cfg.paths.named_conf, file_loader=loader)
+        if named_text is not None
+        else None
+    )
+    if named_cfg is None:
+        result.warnings.append(f"Missing {server_cfg.paths.named_conf} in snapshot.")
+
+    dhcp_text = loader(server_cfg.paths.dhcpd_conf)
+    dhcp_cfg: DhcpConfig = (
+        parse_dhcpd_conf(dhcp_text, source_path=server_cfg.paths.dhcpd_conf, file_loader=loader)
+        if dhcp_text is not None
+        else DhcpConfig()
+    )
+    if dhcp_text is None:
+        result.warnings.append(f"Missing {server_cfg.paths.dhcpd_conf} in snapshot.")
+
+    main_domain = config.network.main_domain.rstrip(".")
+    lab_domain = config.network.lab_domain.rstrip(".")
+    zone_pairs: tuple[tuple[ZoneKind, str], ...] = (
+        ("main", main_domain),
+        ("lab", lab_domain),
+    )
+
+    zone_files: dict[ZoneKind, BindZoneFile | None] = {"main": None, "lab": None}
+    for zone_key, domain in zone_pairs:
+        if named_cfg is not None and domain in named_cfg.zones:
+            z_cfg = named_cfg.zones[domain]
+            if z_cfg.file:
+                z_path = resolve_bind_zone_path(z_cfg.file, named_cfg.directory)
+                z_text = loader(z_path)
+                if z_text is not None:
+                    zone_files[zone_key] = parse_zone_file(z_text, origin=domain)
+                else:
+                    result.warnings.append(f"Zone file {z_path} for '{domain}' missing.")
+
+    # Network & DHCP metadata
+    subnet = ipaddress.IPv4Network(config.network.subnet_cidr, strict=False)
+    gateway: ipaddress.IPv4Address | None = None
+    dynamic_pools: list[DynamicPoolDef] = []
+    matching_subnet = next(
+        (s for s in dhcp_cfg.subnets if s.cidr == config.network.subnet_cidr),
+        dhcp_cfg.subnets[0] if dhcp_cfg.subnets else None,
+    )
+    if matching_subnet is not None:
+        for router in matching_subnet.routers:
+            try:
+                gateway = ipaddress.IPv4Address(router)
+                break
+            except ipaddress.AddressValueError:
+                continue
+        for pool in matching_subnet.pools:
+            for start_s, end_s in pool.ranges:
+                try:
+                    dynamic_pools.append(
+                        DynamicPoolDef(
+                            start=ipaddress.IPv4Address(start_s),
+                            end=ipaddress.IPv4Address(end_s),
+                        )
+                    )
+                except ipaddress.AddressValueError:
+                    result.warnings.append(f"Skipped invalid DHCP range {start_s}-{end_s}.")
+
+    dns_servers: list[ipaddress.IPv4Address] = []
+    for srv in dhcp_cfg.domain_name_servers:
+        try:
+            dns_servers.append(ipaddress.IPv4Address(srv))
+        except ipaddress.AddressValueError:
+            continue
+
+    ddns_style: Literal["interim", "standard", "none"]
+    if dhcp_cfg.ddns_update_style == "standard":
+        ddns_style = "standard"
+    elif dhcp_cfg.ddns_update_style == "none":
+        ddns_style = "none"
+    else:
+        ddns_style = "interim"
+
+    dhcp_settings = DhcpServiceSettings(
+        authoritative=dhcp_cfg.authoritative or True,
+        ddns_update_style=ddns_style,
+        dynamic_pools=dynamic_pools,
+    )
+    if dhcp_cfg.failover_peers:
+        peer = next(iter(dhcp_cfg.failover_peers.values()))
+        dhcp_settings.failover_peer_name = peer.name
+        if peer.port is not None:
+            dhcp_settings.failover_port = peer.port
+        if peer.max_response_delay is not None:
+            dhcp_settings.max_response_delay = peer.max_response_delay
+        if peer.max_unacked_updates is not None:
+            dhcp_settings.max_unacked_updates = peer.max_unacked_updates
+        if peer.load_balance_max_seconds is not None:
+            dhcp_settings.load_balance_max_seconds = peer.load_balance_max_seconds
+        if peer.mclt is not None:
+            dhcp_settings.mclt = peer.mclt
+        if peer.split is not None:
+            dhcp_settings.split = peer.split
+
+    zone_settings: dict[str, ZoneSettings] = {
+        "main": _build_zone_settings(
+            domain=main_domain,
+            zone_file=zone_files["main"],
+            ddns_enabled=main_domain in config.network.ddns_zones,
+        ),
+        "lab": _build_zone_settings(
+            domain=lab_domain,
+            zone_file=zone_files["lab"],
+            ddns_enabled=lab_domain in config.network.ddns_zones,
+        ),
+    }
+
+    # Index A records by IP across zone files to aid zone detection for DHCP reservations.
+    lab_ips: set[ipaddress.IPv4Address] = set()
+    main_ips: set[ipaddress.IPv4Address] = set()
+    zone_ip_sets: tuple[tuple[ZoneKind, set[ipaddress.IPv4Address]], ...] = (
+        ("main", main_ips),
+        ("lab", lab_ips),
+    )
+    for z_key, target_set in zone_ip_sets:
+        zf = zone_files[z_key]
+        if zf is None:
+            continue
+        for rec in zf.records:
+            if rec.rtype == "A":
+                with contextlib.suppress(ipaddress.AddressValueError):
+                    target_set.add(ipaddress.IPv4Address(rec.rdata.strip()))
+
+    imported_hosts: list[HostEntry] = []
+    hosts_by_ip: dict[ipaddress.IPv4Address, HostEntry] = {}
+    hosts_by_key: dict[tuple[str, ZoneKind], HostEntry] = {}
+    seen_macs: set[str] = set()
+
+    # 1. Import DHCP static reservations.
+    for res in dhcp_cfg.hosts:
+        if not res.fixed_addresses:
+            result.warnings.append(f"Skipped DHCP host '{res.name}' without fixed-address.")
+            continue
+        try:
+            addr = ipaddress.IPv4Address(res.fixed_addresses[0])
+        except ipaddress.AddressValueError:
+            result.warnings.append(
+                f"Skipped DHCP host '{res.name}' with non-IPv4 fixed-address "
+                f"'{res.fixed_addresses[0]}'."
+            )
+            continue
+
+        if addr not in subnet:
+            result.warnings.append(
+                f"Skipped DHCP host '{res.name}' ({addr}) outside subnet {subnet}."
+            )
+            continue
+
+        raw_name = res.ddns_hostname or res.hostname or res.name
+        zone_choice: ZoneKind = "main"
+        if raw_name.lower().rstrip(".").endswith(f".{lab_domain}") or (
+            addr in lab_ips and addr not in main_ips
+        ):
+            zone_choice = "lab"
+
+        domain_for_zone = lab_domain if zone_choice == "lab" else main_domain
+        label = _normalize_label(raw_name, domain_for_zone) or _normalize_label(
+            res.name, domain_for_zone
+        )
+        if label is None:
+            result.warnings.append(f"Skipped DHCP host '{res.name}' (invalid DNS hostname).")
+            continue
+
+        if res.mac is None:
+            result.warnings.append(f"Skipped DHCP host '{res.name}' without MAC address.")
+            continue
+        if res.mac in seen_macs or addr in hosts_by_ip or (label, zone_choice) in hosts_by_key:
+            result.warnings.append(
+                f"Skipped duplicate DHCP reservation '{label}' ({addr}, {res.mac})."
+            )
+            continue
+
+        entry = HostEntry(
+            hostname=label,
+            zone=zone_choice,
+            ip=addr,
+            mac=res.mac,
+            mode="reserved",
+            status="active",
+            source="import",
+        )
+        imported_hosts.append(entry)
+        hosts_by_ip[addr] = entry
+        hosts_by_key[(label, zone_choice)] = entry
+        seen_macs.add(res.mac)
+        result.reserved_hosts += 1
+
+    # 2. Import static DNS A records (excluding DDNS DHCID dynamic leases) + preserve extra records.
+    for z_key, domain in zone_pairs:
+        zf = zone_files[z_key]
+        if zf is None:
+            continue
+        dhcid_fqdns = {r.fqdn for r in zf.records if r.rtype == "DHCID"}
+
+        for rec in zf.records:
+            if rec.rtype in ("SOA", "NS"):
+                continue
+            if rec.fqdn in dhcid_fqdns and rec.rtype in ("A", "AAAA", "DHCID", "TXT"):
+                if rec.rtype == "A":
+                    result.skipped_ddns_records += 1
+                continue
+
+            if rec.rtype == "A":
+                try:
+                    addr = ipaddress.IPv4Address(rec.rdata.strip())
+                except ipaddress.AddressValueError:
+                    zone_settings[z_key].extra_records.append(
+                        ZoneExtraRecord(
+                            owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata
+                        )
+                    )
+                    result.extra_records += 1
+                    continue
+
+                simple_label = _normalize_label(rec.owner, domain)
+                is_simple = (
+                    rec.owner != "@"
+                    and "." not in rec.owner.rstrip(".")
+                    and simple_label is not None
+                )
+                if addr not in subnet or not is_simple or simple_label is None:
+                    zone_settings[z_key].extra_records.append(
+                        ZoneExtraRecord(
+                            owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata
+                        )
+                    )
+                    result.extra_records += 1
+                    continue
+
+                if addr in hosts_by_ip:
+                    existing_host = hosts_by_ip[addr]
+                    if (
+                        existing_host.zone == z_key
+                        and existing_host.hostname != simple_label
+                        and simple_label not in existing_host.aliases
+                    ):
+                        existing_host.aliases.append(simple_label)
+                    continue
+
+                if (simple_label, z_key) in hosts_by_key:
+                    zone_settings[z_key].extra_records.append(
+                        ZoneExtraRecord(
+                            owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata
+                        )
+                    )
+                    result.extra_records += 1
+                    continue
+
+                static_entry = HostEntry(
+                    hostname=simple_label,
+                    zone=z_key,
+                    ip=addr,
+                    mode="static",
+                    status="active",
+                    source="import",
+                )
+                imported_hosts.append(static_entry)
+                hosts_by_ip[addr] = static_entry
+                hosts_by_key[(simple_label, z_key)] = static_entry
+                result.static_hosts += 1
+            elif rec.rtype == "CNAME":
+                alias_label = _normalize_label(rec.owner, domain)
+                target_label = _normalize_label(rec.rdata, domain)
+                target_host = hosts_by_key.get((target_label, z_key)) if target_label else None
+                if (
+                    alias_label is not None
+                    and "." not in rec.owner.rstrip(".")
+                    and target_host is not None
+                    and alias_label != target_host.hostname
+                    and alias_label not in target_host.aliases
+                ):
+                    target_host.aliases.append(alias_label)
+                else:
+                    zone_settings[z_key].extra_records.append(
+                        ZoneExtraRecord(
+                            owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata
+                        )
+                    )
+                    result.extra_records += 1
+            else:
+                zone_settings[z_key].extra_records.append(
+                    ZoneExtraRecord(owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata)
+                )
+                result.extra_records += 1
+
+    network_inv = NetworkInventory(
+        subnet_cidr=config.network.subnet_cidr,
+        gateway=gateway,
+        main_domain=main_domain,
+        lab_domain=lab_domain,
+        dns_servers=dns_servers,
+        ddns_zones=list(config.network.ddns_zones),
+        dhcp=dhcp_settings,
+        zones=zone_settings,
+    )
+
+    if merge and inventory_exists(inv_dir):
+        existing = load_inventory(inv_dir)
+        merged_hosts = list(existing.hosts)
+        result.merged_existing_hosts = len(merged_hosts)
+
+        ex_names = {(h.hostname, h.zone) for h in merged_hosts}
+        ex_ips = {h.ip for h in merged_hosts if h.status != "retired" and h.ip is not None}
+        ex_macs = {h.mac for h in merged_hosts if h.status != "retired" and h.mac is not None}
+
+        final_reserved = 0
+        final_static = 0
+        for candidate in imported_hosts:
+            if (candidate.hostname, candidate.zone) in ex_names:
+                continue
+            if candidate.ip is not None and candidate.ip in ex_ips:
+                continue
+            if candidate.mac is not None and candidate.mac in ex_macs:
+                continue
+            merged_hosts.append(candidate)
+            ex_names.add((candidate.hostname, candidate.zone))
+            if candidate.ip is not None:
+                ex_ips.add(candidate.ip)
+            if candidate.mac is not None:
+                ex_macs.add(candidate.mac)
+            if candidate.mode == "reserved":
+                final_reserved += 1
+            else:
+                final_static += 1
+
+        result.reserved_hosts = final_reserved
+        result.static_hosts = final_static
+        inventory = Inventory(
+            network=existing.network if (inv_dir / "network.yaml").is_file() else network_inv,
+            rooms=existing.rooms,
+            hosts=merged_hosts,
+        )
+    else:
+        inventory = Inventory(network=network_inv, rooms={}, hosts=imported_hosts)
+
+    for host in inventory.hosts:
+        if host.room is None and host.ip is not None:
+            host.room = find_room_for_ip(inventory, host.ip)
+
+    save_inventory(inventory, inv_dir)
+
+    for issue in validate_inventory_policies(inventory):
+        result.warnings.append(f"[{issue.code}] {issue.message}")
+
+    return result

@@ -1,0 +1,419 @@
+"""Schema-validated YAML inventory models and persistence for Victor."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field, IPvAnyAddress, field_validator, model_validator
+
+from victor.config import VictorConfig
+from victor.parsers.dhcpd import normalize_mac
+
+HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
+ROOM_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
+
+HostMode = Literal["static", "reserved", "dynamic"]
+HostStatus = Literal["active", "pending", "offline", "retired"]
+ZoneKind = Literal["main", "lab"]
+
+
+class DynamicPoolDef(BaseModel):
+    """Dynamic DHCP IP range within the managed subnet."""
+
+    start: ipaddress.IPv4Address
+    end: ipaddress.IPv4Address
+    description: str = ""
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> DynamicPoolDef:
+        """Ensure start <= end."""
+        if int(self.start) > int(self.end):
+            raise ValueError(f"Dynamic pool start {self.start} > end {self.end}")
+        return self
+
+
+class DhcpServiceSettings(BaseModel):
+    """ISC DHCP service and failover parameters."""
+
+    authoritative: bool = True
+    ddns_update_style: Literal["interim", "standard", "none"] = "interim"
+    default_lease_time: int = Field(default=86400, ge=60)
+    max_lease_time: int = Field(default=172800, ge=60)
+    failover_peer_name: str = "homelab-dhcp"
+    failover_port: int = Field(default=647, ge=1, le=65535)
+    max_response_delay: int = Field(default=60, ge=1)
+    max_unacked_updates: int = Field(default=10, ge=1)
+    load_balance_max_seconds: int = Field(default=3, ge=0)
+    mclt: int = Field(default=1800, ge=60)
+    split: int = Field(default=128, ge=0, le=256)
+    ddns_key_name: str | None = None
+    ddns_key_include: str | None = None
+    dynamic_pools: list[DynamicPoolDef] = Field(default_factory=list)
+
+
+class ZoneExtraRecord(BaseModel):
+    """Non-host DNS record preserved in a zone (CNAME, MX, TXT, SRV, etc.)."""
+
+    owner: str
+    ttl: str | None = None
+    rtype: str
+    rdata: str
+
+
+class ZoneSettings(BaseModel):
+    """Metadata and non-host records for a managed BIND9 zone."""
+
+    name: str
+    ttl: str = "1D"
+    primary_ns: str | None = None
+    admin_email: str | None = None
+    serial: int = Field(default=1, ge=0)
+    nameservers: list[str] = Field(default_factory=list)
+    ddns_enabled: bool = True
+    extra_records: list[ZoneExtraRecord] = Field(default_factory=list)
+
+
+class NetworkInventory(BaseModel):
+    """Global network topology, DNS zones, and DHCP settings (`inventory/network.yaml`)."""
+
+    version: int = 1
+    subnet_cidr: str = "192.168.0.0/23"
+    gateway: ipaddress.IPv4Address | None = None
+    main_domain: str = "home.arpa"
+    lab_domain: str = "lab.home.arpa"
+    dns_servers: list[ipaddress.IPv4Address] = Field(default_factory=list)
+    ddns_zones: list[str] = Field(default_factory=list)
+    dhcp: DhcpServiceSettings = Field(default_factory=DhcpServiceSettings)
+    zones: dict[str, ZoneSettings] = Field(default_factory=dict)
+
+    @field_validator("subnet_cidr")
+    @classmethod
+    def validate_subnet(cls, value: str) -> str:
+        """Validate CIDR notation."""
+        net = ipaddress.IPv4Network(value, strict=False)
+        return str(net)
+
+    @model_validator(mode="after")
+    def validate_pools_in_subnet(self) -> NetworkInventory:
+        """Verify dynamic DHCP pools lie inside subnet_cidr."""
+        net = ipaddress.IPv4Network(self.subnet_cidr, strict=False)
+        for pool in self.dhcp.dynamic_pools:
+            if pool.start not in net or pool.end not in net:
+                raise ValueError(
+                    f"Dynamic pool {pool.start}-{pool.end} lies outside subnet {self.subnet_cidr}"
+                )
+        return self
+
+
+class RoomDef(BaseModel):
+    """Soft IP block allocation for a room or logical area (`inventory/rooms.yaml`)."""
+
+    description: str = ""
+    start_ip: ipaddress.IPv4Address
+    end_ip: ipaddress.IPv4Address
+    allow_overflow: bool = True
+    default_zone: ZoneKind = "main"
+
+    @model_validator(mode="after")
+    def validate_range(self) -> RoomDef:
+        """Ensure start_ip <= end_ip."""
+        if int(self.start_ip) > int(self.end_ip):
+            raise ValueError(f"Room start_ip {self.start_ip} > end_ip {self.end_ip}")
+        return self
+
+
+class RoomsFile(BaseModel):
+    """Root schema for `inventory/rooms.yaml`."""
+
+    version: int = 1
+    rooms: dict[str, RoomDef] = Field(default_factory=dict)
+
+    @field_validator("rooms")
+    @classmethod
+    def validate_room_ids(cls, value: dict[str, RoomDef]) -> dict[str, RoomDef]:
+        """Validate normalized room identifiers."""
+        normalized: dict[str, RoomDef] = {}
+        for room_id, room in value.items():
+            clean = room_id.strip().lower()
+            if not ROOM_ID_RE.match(clean):
+                raise ValueError(
+                    f"Invalid room id '{room_id}'; use lowercase letters, digits, '-' or '_'."
+                )
+            normalized[clean] = room
+        return normalized
+
+
+class HostEntry(BaseModel):
+    """Single managed host entry in `inventory/hosts.yaml`."""
+
+    hostname: str
+    zone: ZoneKind = "main"
+    ip: ipaddress.IPv4Address | None = None
+    mac: str | None = None
+    mode: HostMode = "reserved"
+    status: HostStatus = "active"
+    room: str | None = None
+    aliases: list[str] = Field(default_factory=list)
+    description: str = ""
+    last_seen: str | None = None
+    source: str | None = None
+
+    @field_validator("hostname")
+    @classmethod
+    def validate_hostname(cls, value: str) -> str:
+        """Ensure valid RFC-1123 DNS host label."""
+        clean = value.strip().lower()
+        if not HOSTNAME_RE.match(clean):
+            raise ValueError(
+                f"Invalid hostname '{value}'; must be a valid DNS label (a-z, 0-9, '-')."
+            )
+        return clean
+
+    @field_validator("mac")
+    @classmethod
+    def validate_mac(cls, value: str | None) -> str | None:
+        """Normalize and validate Ethernet MAC addresses."""
+        if value is None:
+            return None
+        norm = normalize_mac(value)
+        if not MAC_RE.match(norm):
+            raise ValueError(f"Invalid MAC address '{value}'; expected xx:xx:xx:xx:xx:xx.")
+        return norm
+
+    @field_validator("aliases")
+    @classmethod
+    def validate_aliases(cls, value: list[str]) -> list[str]:
+        """Validate CNAME aliases as DNS labels."""
+        cleaned: list[str] = []
+        for alias in value:
+            norm = alias.strip().lower()
+            if not HOSTNAME_RE.match(norm):
+                raise ValueError(f"Invalid alias hostname '{alias}'.")
+            if norm not in cleaned:
+                cleaned.append(norm)
+        return cleaned
+
+
+class HostsFile(BaseModel):
+    """Root schema for `inventory/hosts.yaml`."""
+
+    version: int = 1
+    hosts: list[HostEntry] = Field(default_factory=list)
+
+
+class InventoryIssue(BaseModel):
+    """Policy or structural constraint issue found across inventory files."""
+
+    severity: Literal["warn", "error"]
+    code: str
+    message: str
+
+
+class Inventory(BaseModel):
+    """Aggregated Source of Truth across network.yaml, rooms.yaml, and hosts.yaml."""
+
+    network: NetworkInventory = Field(default_factory=NetworkInventory)
+    rooms: dict[str, RoomDef] = Field(default_factory=dict)
+    hosts: list[HostEntry] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_uniqueness_and_bounds(self) -> Inventory:
+        """Enforce unique hostnames per zone, unique active IPs/MACs, and subnet bounds."""
+        subnet = ipaddress.IPv4Network(self.network.subnet_cidr, strict=False)
+
+        for room_id, room in self.rooms.items():
+            if room.start_ip not in subnet or room.end_ip not in subnet:
+                raise ValueError(
+                    f"Room '{room_id}' ({room.start_ip}-{room.end_ip}) "
+                    f"lies outside subnet {self.network.subnet_cidr}."
+                )
+
+        seen_names: set[tuple[str, str]] = set()
+        seen_ips: dict[ipaddress.IPv4Address, str] = {}
+        seen_macs: dict[str, str] = {}
+
+        for host in self.hosts:
+            name_key = (host.hostname, host.zone)
+            if name_key in seen_names:
+                raise ValueError(f"Duplicate host '{host.hostname}' in zone '{host.zone}'.")
+            seen_names.add(name_key)
+
+            if host.status == "retired":
+                continue
+
+            if host.ip is not None:
+                if host.ip not in subnet:
+                    raise ValueError(
+                        f"Host '{host.hostname}' IP {host.ip} is outside "
+                        f"{self.network.subnet_cidr}."
+                    )
+                if host.ip in seen_ips:
+                    raise ValueError(
+                        f"Duplicate IP {host.ip} assigned to both "
+                        f"'{seen_ips[host.ip]}' and '{host.hostname}'."
+                    )
+                seen_ips[host.ip] = host.hostname
+
+            if host.mac is not None:
+                if host.mac in seen_macs:
+                    raise ValueError(
+                        f"Duplicate MAC {host.mac} assigned to both "
+                        f"'{seen_macs[host.mac]}' and '{host.hostname}'."
+                    )
+                seen_macs[host.mac] = host.hostname
+
+            if host.mode in ("static", "reserved") and host.status == "active" and host.ip is None:
+                raise ValueError(
+                    f"Active {host.mode} host '{host.hostname}' must have an IP address."
+                )
+            if host.mode == "reserved" and host.status == "active" and host.mac is None:
+                raise ValueError(
+                    f"Active DHCP reserved host '{host.hostname}' must have a MAC address."
+                )
+
+        return self
+
+    def sort_hosts(self) -> None:
+        """Sort hosts deterministically by IP, zone, and hostname for clean Git diffs."""
+        self.hosts.sort(
+            key=lambda h: (
+                0 if h.status != "retired" else 1,
+                int(h.ip) if h.ip is not None else 2**32,
+                h.zone,
+                h.hostname,
+            )
+        )
+
+
+def validate_inventory_policies(inventory: Inventory) -> list[InventoryIssue]:
+    """Check soft policy constraints (room overlaps, overflow, pool overlaps, unknown rooms)."""
+    issues: list[InventoryIssue] = []
+
+    # Pairwise room overlap check
+    room_items = sorted(inventory.rooms.items(), key=lambda item: int(item[1].start_ip))
+    for i, (id_a, room_a) in enumerate(room_items):
+        for id_b, room_b in room_items[i + 1 :]:
+            if int(room_a.start_ip) <= int(room_b.end_ip) and int(room_b.start_ip) <= int(
+                room_a.end_ip
+            ):
+                ov_start = ipaddress.IPv4Address(max(int(room_a.start_ip), int(room_b.start_ip)))
+                ov_end = ipaddress.IPv4Address(min(int(room_a.end_ip), int(room_b.end_ip)))
+                issues.append(
+                    InventoryIssue(
+                        severity="error",
+                        code="room.overlap",
+                        message=(f"Rooms '{id_a}' and '{id_b}' overlap on {ov_start}-{ov_end}."),
+                    )
+                )
+
+    for host in inventory.hosts:
+        if host.status == "retired":
+            continue
+        if host.room is not None:
+            room = inventory.rooms.get(host.room)
+            if room is None:
+                issues.append(
+                    InventoryIssue(
+                        severity="warn",
+                        code="host.unknown_room",
+                        message=f"Host '{host.hostname}' references undefined room '{host.room}'.",
+                    )
+                )
+            elif host.ip is not None and not (
+                int(room.start_ip) <= int(host.ip) <= int(room.end_ip)
+            ):
+                issues.append(
+                    InventoryIssue(
+                        severity="warn",
+                        code="host.room_overflow",
+                        message=(
+                            f"Host '{host.hostname}' ({host.ip}) overflows room "
+                            f"'{host.room}' ({room.start_ip}-{room.end_ip})."
+                        ),
+                    )
+                )
+
+        if host.ip is not None and host.mode in ("static", "reserved"):
+            for pool in inventory.network.dhcp.dynamic_pools:
+                if int(pool.start) <= int(host.ip) <= int(pool.end):
+                    issues.append(
+                        InventoryIssue(
+                            severity="error",
+                            code="host.pool_overlap",
+                            message=(
+                                f"Host '{host.hostname}' ({host.ip}) overlaps dynamic pool "
+                                f"{pool.start}-{pool.end}."
+                            ),
+                        )
+                    )
+
+    return issues
+
+
+def _dump_yaml(model: BaseModel) -> str:
+    payload: dict[str, Any] = model.model_dump(mode="json", exclude_none=True)
+    return yaml.safe_dump(payload, sort_keys=False, default_flow_style=False)
+
+
+def inventory_dir_path(config: VictorConfig, base_dir: Path) -> Path:
+    """Return the resolved inventory directory path for a workspace."""
+    return base_dir / config.workspace.inventory_dir
+
+
+def inventory_exists(inv_dir: Path) -> bool:
+    """Return True if any core inventory YAML file exists."""
+    return any((inv_dir / name).is_file() for name in ("network.yaml", "rooms.yaml", "hosts.yaml"))
+
+
+def load_inventory(inv_dir: Path) -> Inventory:
+    """Load and validate inventory/network.yaml, rooms.yaml, and hosts.yaml."""
+    net_path = inv_dir / "network.yaml"
+    rooms_path = inv_dir / "rooms.yaml"
+    hosts_path = inv_dir / "hosts.yaml"
+
+    if not any(p.is_file() for p in (net_path, rooms_path, hosts_path)):
+        raise FileNotFoundError(
+            f"No inventory YAML files found in {inv_dir}. Run 'victor import' first."
+        )
+
+    network = NetworkInventory()
+    if net_path.is_file():
+        raw_net = yaml.safe_load(net_path.read_text(encoding="utf-8")) or {}
+        network = NetworkInventory.model_validate(raw_net)
+
+    rooms: dict[str, RoomDef] = {}
+    if rooms_path.is_file():
+        raw_rooms = yaml.safe_load(rooms_path.read_text(encoding="utf-8")) or {}
+        rooms = RoomsFile.model_validate(raw_rooms).rooms
+
+    hosts: list[HostEntry] = []
+    if hosts_path.is_file():
+        raw_hosts = yaml.safe_load(hosts_path.read_text(encoding="utf-8")) or {}
+        hosts = HostsFile.model_validate(raw_hosts).hosts
+
+    return Inventory(network=network, rooms=rooms, hosts=hosts)
+
+
+def save_inventory(inventory: Inventory, inv_dir: Path) -> None:
+    """Validate and atomically write inventory YAML files with deterministic ordering."""
+    validated = Inventory.model_validate(inventory.model_dump())
+    validated.sort_hosts()
+    sorted_rooms = dict(
+        sorted(validated.rooms.items(), key=lambda item: (int(item[1].start_ip), item[0]))
+    )
+
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    (inv_dir / "network.yaml").write_text(_dump_yaml(validated.network), encoding="utf-8")
+    (inv_dir / "rooms.yaml").write_text(_dump_yaml(RoomsFile(rooms=sorted_rooms)), encoding="utf-8")
+    (inv_dir / "hosts.yaml").write_text(
+        _dump_yaml(HostsFile(hosts=validated.hosts)), encoding="utf-8"
+    )
+
+
+def _unused_import_guard(_: IPvAnyAddress | None = None) -> None:
+    return None

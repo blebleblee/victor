@@ -1,0 +1,242 @@
+"""Unit tests for deterministic Jinja2 config generation and validation."""
+
+from __future__ import annotations
+
+import ipaddress
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from victor.build import BuildError, build_configs, reverse_subnets_for_cidr
+from victor.config import VictorConfig
+from victor.inventory import (
+    DhcpServiceSettings,
+    DynamicPoolDef,
+    HostEntry,
+    Inventory,
+    NetworkInventory,
+    ZoneExtraRecord,
+    ZoneSettings,
+    save_inventory,
+)
+from victor.parsers.bind import parse_named_conf, parse_zone_file
+from victor.parsers.dhcpd import parse_dhcpd_conf
+
+
+def _config() -> VictorConfig:
+    return VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa", "lab.home.arpa"],
+            },
+            "servers": {
+                "primary": {
+                    "role": "primary",
+                    "host": "homelab-primary",
+                    "ip": "192.168.0.2",
+                    "adguard_host": "127.0.0.1",
+                    "adguard_port": 5353,
+                },
+                "secondary": {
+                    "role": "secondary",
+                    "host": "homelab-nuc",
+                    "ip": "192.168.0.3",
+                    "adguard_host": "127.0.0.1",
+                    "adguard_port": 5353,
+                },
+            },
+        }
+    )
+
+
+def _seed_inventory(base_dir: Path) -> None:
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            gateway=ipaddress.IPv4Address("192.168.0.1"),
+            main_domain="home.arpa",
+            lab_domain="lab.home.arpa",
+            dns_servers=[
+                ipaddress.IPv4Address("192.168.0.2"),
+                ipaddress.IPv4Address("192.168.0.3"),
+            ],
+            ddns_zones=["home.arpa", "lab.home.arpa"],
+            dhcp=DhcpServiceSettings(
+                dynamic_pools=[
+                    DynamicPoolDef(
+                        start=ipaddress.IPv4Address("192.168.1.100"),
+                        end=ipaddress.IPv4Address("192.168.1.200"),
+                    )
+                ]
+            ),
+            zones={
+                "main": ZoneSettings(
+                    name="home.arpa",
+                    serial=2026112405,
+                    nameservers=["ns1.home.arpa.", "ns2.home.arpa."],
+                    extra_records=[ZoneExtraRecord(owner="@", rtype="TXT", rdata='"v=spf1 -all"')],
+                ),
+                "lab": ZoneSettings(
+                    name="lab.home.arpa",
+                    serial=2026112405,
+                    nameservers=["ns1.home.arpa.", "ns2.home.arpa."],
+                ),
+            },
+        ),
+        hosts=[
+            HostEntry(
+                hostname="nas",
+                zone="main",
+                ip=ipaddress.IPv4Address("192.168.0.10"),
+                mac="aa:bb:cc:dd:ee:10",
+                mode="reserved",
+                status="active",
+                aliases=["files"],
+            ),
+            HostEntry(
+                hostname="router",
+                zone="main",
+                ip=ipaddress.IPv4Address("192.168.0.1"),
+                mode="static",
+                status="active",
+            ),
+            HostEntry(
+                hostname="k3s-1",
+                zone="lab",
+                ip=ipaddress.IPv4Address("192.168.1.50"),
+                mac="aa:bb:cc:dd:ee:50",
+                mode="reserved",
+                status="active",
+            ),
+            HostEntry(
+                hostname="old-box",
+                zone="main",
+                mode="reserved",
+                status="retired",
+            ),
+        ],
+    )
+    save_inventory(inv, base_dir / "inventory")
+
+
+def _seed_snapshot_with_ddns(base_dir: Path) -> None:
+    snap_id = "20261124T185500Z"
+    snaps = base_dir / "snapshots"
+    snaps.mkdir(parents=True, exist_ok=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named" / "master").mkdir(parents=True)
+    (files / "etc" / "named.conf").write_text(
+        """options { directory "/var/lib/named"; };
+zone "home.arpa" { type master; file "master/home.arpa.zone"; };
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112409 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+guest-phone IN A 192.168.1.120
+            IN DHCID ( AABBCC1122 )
+; Even if nas had an old DHCID, managed inventory must supersede it:
+nas         IN A 192.168.1.199
+            IN DHCID ( DEADBEEF )
+""",
+        encoding="utf-8",
+    )
+
+
+def test_reverse_subnets_for_slash_23() -> None:
+    rev = reverse_subnets_for_cidr("192.168.0.0/23")
+    assert [r[0] for r in rev] == ["0.168.192.in-addr.arpa", "1.168.192.in-addr.arpa"]
+
+
+def test_build_renders_primary_secondary_ptrs_and_preserves_ddns(tmp_path: Path) -> None:
+    _seed_inventory(tmp_path)
+    _seed_snapshot_with_ddns(tmp_path)
+    fixed_now = datetime(2026, 11, 24, 18, 56, 0, tzinfo=UTC)
+
+    manifest = build_configs(
+        _config(),
+        base_dir=tmp_path,
+        now=fixed_now,
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+    )
+
+    assert manifest.serials["home.arpa"] == 2026112410  # bumped above snapshot 2026112409
+    assert manifest.preserved_ddns_counts["home.arpa"] == 2  # guest-phone A + DHCID, not nas
+
+    gen_dir = tmp_path / "generated"
+    assert (gen_dir / "build-manifest.json").is_file()
+
+    # Check primary main zone file
+    main_zone_txt = (
+        gen_dir / "primary" / "var" / "lib" / "named" / "master" / "home.arpa.zone"
+    ).read_text(encoding="utf-8")
+    main_zone = parse_zone_file(main_zone_txt, origin="home.arpa")
+    assert main_zone.soa is not None
+    assert main_zone.soa.serial == 2026112410
+
+    a_map = {r.fqdn: r.rdata for r in main_zone.records if r.rtype == "A"}
+    assert a_map["ns1.home.arpa"] == "192.168.0.2"  # synthesized NS glue
+    assert a_map["ns2.home.arpa"] == "192.168.0.3"
+    assert a_map["nas.home.arpa"] == "192.168.0.10"
+    assert a_map["guest-phone.home.arpa"] == "192.168.1.120"  # preserved DDNS
+    assert "old-box.home.arpa" not in a_map  # retired excluded
+
+    # Check both /24 reverse PTR zones
+    rev0_txt = (
+        gen_dir / "primary" / "var" / "lib" / "named" / "master" / "0.168.192.in-addr.arpa.zone"
+    ).read_text(encoding="utf-8")
+    rev1_txt = (
+        gen_dir / "primary" / "var" / "lib" / "named" / "master" / "1.168.192.in-addr.arpa.zone"
+    ).read_text(encoding="utf-8")
+    assert "10       IN PTR   nas.home.arpa." in rev0_txt
+    assert "50       IN PTR   k3s-1.lab.home.arpa." in rev1_txt
+
+    # Check primary vs secondary named.conf
+    pri_named = parse_named_conf(
+        (gen_dir / "primary" / "etc" / "named.conf").read_text(encoding="utf-8"),
+        file_loader=lambda p: (gen_dir / "primary" / p.lstrip("/")).read_text(encoding="utf-8"),
+    )
+    sec_named = parse_named_conf(
+        (gen_dir / "secondary" / "etc" / "named.conf").read_text(encoding="utf-8"),
+        file_loader=lambda p: (gen_dir / "secondary" / p.lstrip("/")).read_text(encoding="utf-8"),
+    )
+    assert pri_named.zones["0.168.192.in-addr.arpa"].zone_type == "master"
+    assert sec_named.zones["0.168.192.in-addr.arpa"].zone_type == "slave"
+    assert sec_named.zones["home.arpa"].masters == ["192.168.0.2"]
+
+    # Check primary vs secondary dhcpd.conf parity
+    pri_dhcp = parse_dhcpd_conf(
+        (gen_dir / "primary" / "etc" / "dhcpd.conf").read_text(encoding="utf-8")
+    )
+    sec_dhcp = parse_dhcpd_conf(
+        (gen_dir / "secondary" / "etc" / "dhcpd.conf").read_text(encoding="utf-8")
+    )
+    assert pri_dhcp.failover_peers["homelab-dhcp"].mclt == 1800
+    assert sec_dhcp.failover_peers["homelab-dhcp"].mclt is None
+    assert [(h.name, h.mac, h.fixed_addresses) for h in pri_dhcp.hosts] == [
+        (h.name, h.mac, h.fixed_addresses) for h in sec_dhcp.hosts
+    ]
+    assert {h.name for h in pri_dhcp.hosts} == {"nas", "k3s-1-lab"}  # static router excluded
+
+
+def test_build_require_validation_fails_when_no_validators_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_inventory(tmp_path)
+    monkeypatch.setattr("victor.build.shutil.which", lambda _: None)
+
+    with pytest.raises(BuildError, match="require-validation"):
+        build_configs(
+            _config(),
+            base_dir=tmp_path,
+            require_validation=True,
+        )

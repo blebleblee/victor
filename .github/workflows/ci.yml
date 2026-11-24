@@ -8,7 +8,7 @@ on:
 
 jobs:
   quality-and-unit:
-    name: Lint, Typecheck & Unit Tests
+    name: Lint, Typecheck, Unit Tests & Package Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,3 +34,34 @@ jobs:
 
       - name: Run unit tests
         run: uv run pytest tests/unit -v --cov=victor --cov-report=term-missing
+
+      - name: Build wheel and verify CLI entrypoint
+        run: |
+          uv build
+          uv run --no-project --with dist/*.whl victor version
+
+  docker-integration:
+    name: Docker BIND9 & ISC DHCP Validation
+    runs-on: ubuntu-latest
+    needs: quality-and-unit
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --locked || uv sync
+
+      - name: Pull validation containers
+        run: |
+          docker pull internetsystemsconsortium/bind9:9.18
+          docker pull networkboot/dhcpd:latest
+
+      - name: Run Docker integration tests
+        run: uv run pytest tests/integration -v -m integration

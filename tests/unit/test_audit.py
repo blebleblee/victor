@@ -1,0 +1,291 @@
+"""Unit tests for the Victor service & config auditor."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from victor.audit import audit_workspace
+from victor.config import ServerConfig, VictorConfig
+from victor.transport import CommandResult, RemoteTransport
+
+
+def _base_config() -> VictorConfig:
+    return VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa", "lab.home.arpa"],
+            },
+            "servers": {
+                "primary": {"role": "primary", "host": "192.168.0.2", "use_sudo": True},
+                "secondary": {"role": "secondary", "host": "192.168.0.3", "use_sudo": True},
+            },
+        }
+    )
+
+
+def _write_snapshot_file(root: Path, server: str, remote_path: str, content: str) -> None:
+    target = root / server / "files" / remote_path.lstrip("/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+
+
+def _write_diag_file(root: Path, server: str, filename: str, content: str) -> None:
+    target = root / server / "diagnostics" / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+
+
+def _seed_healthy_snapshot(base_dir: Path, snap_id: str = "20261124T180000Z") -> Path:
+    snaps = base_dir / "snapshots"
+    snaps.mkdir(parents=True, exist_ok=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    snap_root = snaps / snap_id
+
+    primary_named = """
+    options {
+        directory "/var/lib/named";
+        forwarders { 127.0.0.1 port 5353; };
+        forward only;
+        allow-transfer { 192.168.0.3; };
+        also-notify { 192.168.0.3; };
+    };
+    zone "home.arpa" IN {
+        type master;
+        file "master/home.arpa.zone";
+        allow-update { key "dhcp-key"; };
+    };
+    zone "lab.home.arpa" IN {
+        type master;
+        file "master/lab.home.arpa.zone";
+        allow-update { key "dhcp-key"; };
+    };
+    """
+    secondary_named = """
+    options {
+        directory "/var/lib/named";
+        forwarders { 127.0.0.1 port 5353; };
+        forward only;
+    };
+    zone "home.arpa" IN {
+        type slave;
+        file "slave/home.arpa.zone";
+        masters { 192.168.0.2; };
+    };
+    zone "lab.home.arpa" IN {
+        type slave;
+        file "slave/lab.home.arpa.zone";
+        masters { 192.168.0.2; };
+    };
+    """
+    zone_template = """
+$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+ns1 IN A 192.168.0.2
+"""
+    primary_dhcp = """
+    authoritative;
+    ddns-update-style interim;
+    failover peer "homelab-dhcp" {
+        primary;
+        address 192.168.0.2;
+        port 647;
+        peer address 192.168.0.3;
+        peer port 647;
+        max-response-delay 60;
+        max-unacked-updates 10;
+        load balance max seconds 3;
+        mclt 1800;
+        split 128;
+    }
+    subnet 192.168.0.0 netmask 255.255.254.0 {
+        pool {
+            failover peer "homelab-dhcp";
+            range 192.168.0.150 192.168.0.250;
+        }
+    }
+    host nas {
+        hardware ethernet aa:bb:cc:dd:ee:10;
+        fixed-address 192.168.0.10;
+    }
+    """
+    secondary_dhcp = """
+    authoritative;
+    ddns-update-style interim;
+    failover peer "homelab-dhcp" {
+        secondary;
+        address 192.168.0.3;
+        port 647;
+        peer address 192.168.0.2;
+        peer port 647;
+        max-response-delay 60;
+        max-unacked-updates 10;
+        load balance max seconds 3;
+    }
+    subnet 192.168.0.0 netmask 255.255.254.0 {
+        pool {
+            failover peer "homelab-dhcp";
+            range 192.168.0.150 192.168.0.250;
+        }
+    }
+    host nas {
+        hardware ethernet AA:BB:CC:DD:EE:10;
+        fixed-address 192.168.0.10;
+    }
+    """
+
+    _write_snapshot_file(snap_root, "primary", "/etc/named.conf", primary_named)
+    _write_snapshot_file(
+        snap_root, "primary", "/var/lib/named/master/home.arpa.zone", zone_template
+    )
+    _write_snapshot_file(
+        snap_root, "primary", "/var/lib/named/master/lab.home.arpa.zone", zone_template
+    )
+    _write_snapshot_file(snap_root, "primary", "/etc/dhcpd.conf", primary_dhcp)
+    _write_snapshot_file(snap_root, "primary", "/etc/sysconfig/dhcpd", 'DHCPD_INTERFACE="eth0"\n')
+
+    _write_snapshot_file(snap_root, "secondary", "/etc/named.conf", secondary_named)
+    _write_snapshot_file(snap_root, "secondary", "/etc/dhcpd.conf", secondary_dhcp)
+    _write_snapshot_file(snap_root, "secondary", "/etc/sysconfig/dhcpd", 'DHCPD_INTERFACE="eth0"\n')
+
+    for srv in ("primary", "secondary"):
+        _write_diag_file(snap_root, srv, "services.txt", "active\nactive\n")
+        _write_diag_file(snap_root, srv, "sockets.txt", "udp UNCONN 0 0 127.0.0.1:5353 0.0.0.0:*\n")
+
+    return snap_root
+
+
+def test_audit_healthy_snapshot_passes(tmp_path: Path) -> None:
+    _seed_healthy_snapshot(tmp_path)
+    report = audit_workspace(_base_config(), base_dir=tmp_path)
+
+    assert not report.has_failures(strict=True)
+    assert report.counts["fail"] == 0
+    assert report.counts["warn"] == 0
+    assert report.counts["pass"] > 0
+
+
+def test_audit_detects_dhcp_drift_failover_errors_and_adguard_mismatch(tmp_path: Path) -> None:
+    snap_root = _seed_healthy_snapshot(tmp_path)
+
+    # Break secondary named.conf (wrong forwarder port) and secondary dhcpd.conf (drift + mclt bug).
+    _write_snapshot_file(
+        snap_root,
+        "secondary",
+        "/etc/named.conf",
+        """
+        options {
+            directory "/var/lib/named";
+            forwarders { 8.8.8.8 port 53; };
+        };
+        zone "home.arpa" { type slave; masters { 192.168.0.2; }; };
+        zone "lab.home.arpa" { type slave; masters { 192.168.0.2; }; };
+        """,
+    )
+    _write_snapshot_file(
+        snap_root,
+        "secondary",
+        "/etc/dhcpd.conf",
+        """
+        failover peer "homelab-dhcp" {
+            secondary;
+            address 192.168.0.3;
+            port 647;
+            peer address 192.168.0.2;
+            peer port 647;
+            mclt 1800;
+        }
+        subnet 192.168.0.0 netmask 255.255.254.0 {
+            pool {
+                failover peer "homelab-dhcp";
+                range 192.168.0.150 192.168.0.240;
+            }
+        }
+        host nas {
+            hardware ethernet aa:bb:cc:dd:ee:10;
+            fixed-address 192.168.0.160;
+        }
+        host printer {
+            hardware ethernet aa:bb:cc:dd:ee:20;
+            fixed-address 192.168.0.20;
+        }
+        """,
+    )
+    _write_snapshot_file(snap_root, "secondary", "/etc/sysconfig/dhcpd", 'DHCPD_INTERFACE=""\n')
+
+    report = audit_workspace(_base_config(), base_dir=tmp_path)
+    assert report.has_failures()
+    ids = {f.check_id: f for f in report.findings}
+
+    assert ids["adguard.forwarders"].severity == "fail"
+    assert ids["dhcp.failover.peer.homelab-dhcp"].severity == "fail"
+    assert ids["dhcp.failover.pools"].severity == "fail"
+    assert ids["dhcp.reservations.parity.mismatch"].severity == "fail"
+    assert ids["dhcp.reservations.parity.missing_primary"].severity == "fail"
+    assert ids["dhcp.reservation.nas.pool_overlap"].severity == "fail"
+    assert ids["dhcp.sysconfig.interface"].severity == "warn"
+
+
+class _FakeLiveTransport(RemoteTransport):
+    def __init__(self, server: ServerConfig, *, secondary_lag: bool = False) -> None:
+        self.server = server
+        self.secondary_lag = secondary_lag
+        self.closed = False
+
+    def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+        if command.startswith("dig @127.0.0.1"):
+            lag = self.server.role == "secondary" and self.secondary_lag
+            serial = "2026112400" if lag else "2026112401"
+            out = f"ns1.home.arpa. admin.home.arpa. {serial} 10800 900 604800 86400\n"
+            return CommandResult(command, 0, out, "")
+        if command.startswith("dig @"):
+            return CommandResult(command, 0, "a.root-servers.net.\n", "")
+        if command.startswith("named-checkzone"):
+            out = "zone home.arpa/IN: loaded serial 2026112401\nOK\n"
+            return CommandResult(command, 0, out, "")
+        return CommandResult(command, 0, "", "")
+
+    def file_exists(self, remote_path: str) -> bool:
+        return False
+
+    def is_dir(self, remote_path: str) -> bool:
+        return False
+
+    def read_bytes(self, remote_path: str) -> bytes:
+        return b""
+
+    def write_bytes(self, remote_path: str, data: bytes) -> None:
+        return None
+
+    def list_files_recursive(self, remote_dir: str) -> list[str]:
+        return []
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_audit_live_checks_and_soa_drift(tmp_path: Path) -> None:
+    _seed_healthy_snapshot(tmp_path)
+    transports: list[_FakeLiveTransport] = []
+
+    def factory(server: ServerConfig) -> RemoteTransport:
+        tr = _FakeLiveTransport(server, secondary_lag=True)
+        transports.append(tr)
+        return tr
+
+    report = audit_workspace(
+        _base_config(),
+        base_dir=tmp_path,
+        live=True,
+        transport_factory=factory,
+    )
+    assert report.live_checks_run is True
+    assert all(tr.closed for tr in transports)
+    by_id = {f.check_id: f for f in report.findings}
+    assert by_id["live.bind.checkconf"].severity == "pass"
+    assert by_id["live.dhcp.syntax"].severity == "pass"
+    assert by_id["live.adguard.dig"].severity == "pass"
+    assert by_id["live.bind.soa_sync.home.arpa"].severity == "warn"

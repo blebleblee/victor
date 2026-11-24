@@ -1,0 +1,148 @@
+"""Unit tests for bootstrapping and merging YAML inventory from snapshots."""
+
+from __future__ import annotations
+
+import ipaddress
+from pathlib import Path
+
+import pytest
+
+from victor.config import VictorConfig
+from victor.importer import import_snapshot_to_inventory
+from victor.inventory import RoomDef, load_inventory, save_inventory
+
+
+def _config() -> VictorConfig:
+    return VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa", "lab.home.arpa"],
+            },
+            "servers": {
+                "primary": {"role": "primary", "host": "192.168.0.2"},
+            },
+        }
+    )
+
+
+def _seed_pull_snapshot(base_dir: Path, snap_id: str = "20261124T183000Z") -> None:
+    snaps = base_dir / "snapshots"
+    snaps.mkdir(parents=True, exist_ok=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named" / "master").mkdir(parents=True)
+
+    (files / "etc" / "named.conf").write_text(
+        """options { directory "/var/lib/named"; };
+zone "home.arpa" { type master; file "master/home.arpa.zone"; allow-update { key "k"; }; };
+zone "lab.home.arpa" { type master; file "master/lab.home.arpa.zone"; allow-update { key "k"; }; };
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112405 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+ns1 IN A 192.168.0.2
+nas IN A 192.168.0.10
+files IN CNAME nas.home.arpa.
+phone-dyn IN A 192.168.1.110
+          IN DHCID ( AABBCCDD )
+ext IN A 10.10.10.10
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "lab.home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112402 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+k3s-1 IN A 192.168.0.50
+""",
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.conf").write_text(
+        """authoritative;
+ddns-update-style interim;
+failover peer "homelab-dhcp" {
+    primary;
+    address 192.168.0.2;
+    port 647;
+    peer address 192.168.0.3;
+    peer port 647;
+    mclt 1800;
+    split 128;
+}
+subnet 192.168.0.0 netmask 255.255.254.0 {
+    option routers 192.168.0.1;
+    option domain-name-servers 192.168.0.2, 192.168.0.3;
+    pool {
+        failover peer "homelab-dhcp";
+        range 192.168.1.100 192.168.1.200;
+    }
+}
+host nas_box {
+    hardware ethernet aa:bb:cc:dd:ee:10;
+    fixed-address 192.168.0.10;
+    option host-name "nas";
+}
+host k3s-1 {
+    hardware ethernet aa:bb:cc:dd:ee:50;
+    fixed-address 192.168.0.50;
+    ddns-hostname "k3s-1.lab.home.arpa";
+}
+""",
+        encoding="utf-8",
+    )
+
+
+def test_import_snapshot_bootstraps_yaml_inventory(tmp_path: Path) -> None:
+    _seed_pull_snapshot(tmp_path)
+    res = import_snapshot_to_inventory(_config(), base_dir=tmp_path)
+
+    assert res.reserved_hosts == 2
+    assert res.static_hosts == 1  # ns1
+    assert res.skipped_ddns_records == 1  # phone-dyn with DHCID skipped
+    assert res.extra_records == 1  # ext 10.10.10.10 preserved as extra record
+
+    inv = load_inventory(tmp_path / "inventory")
+    assert inv.network.gateway == ipaddress.IPv4Address("192.168.0.1")
+    assert inv.network.dhcp.dynamic_pools[0].start == ipaddress.IPv4Address("192.168.1.100")
+    assert inv.network.zones["main"].serial == 2026112405
+    assert inv.network.zones["main"].extra_records[0].owner == "ext"
+
+    by_name = {(h.hostname, h.zone): h for h in inv.hosts}
+    assert by_name[("nas", "main")].mode == "reserved"
+    assert by_name[("nas", "main")].aliases == ["files"]
+    assert by_name[("k3s-1", "lab")].mode == "reserved"
+    assert by_name[("ns1", "main")].mode == "static"
+
+
+def test_import_requires_force_or_merge_and_merge_preserves_rooms(tmp_path: Path) -> None:
+    _seed_pull_snapshot(tmp_path)
+    import_snapshot_to_inventory(_config(), base_dir=tmp_path)
+
+    with pytest.raises(FileExistsError, match="--merge"):
+        import_snapshot_to_inventory(_config(), base_dir=tmp_path)
+
+    # User creates a room and retires/adds a host, then re-imports with --merge.
+    inv = load_inventory(tmp_path / "inventory")
+    inv.rooms["lab"] = RoomDef(
+        start_ip=ipaddress.IPv4Address("192.168.0.50"),
+        end_ip=ipaddress.IPv4Address("192.168.0.60"),
+        default_zone="lab",
+    )
+    save_inventory(inv, tmp_path / "inventory")
+
+    merged = import_snapshot_to_inventory(_config(), base_dir=tmp_path, merge=True)
+    assert merged.merged_existing_hosts == 3
+    assert merged.reserved_hosts == 0
+    assert merged.static_hosts == 0
+
+    reloaded = load_inventory(tmp_path / "inventory")
+    assert "lab" in reloaded.rooms
+    k3s = next(h for h in reloaded.hosts if h.hostname == "k3s-1")
+    assert k3s.room == "lab"

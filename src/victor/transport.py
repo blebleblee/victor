@@ -39,6 +39,9 @@ class RemoteTransport(Protocol):
     def read_bytes(self, remote_path: str) -> bytes:
         """Read bytes from a remote file."""
 
+    def write_bytes(self, remote_path: str, data: bytes) -> None:
+        """Write bytes to a remote file, creating parent directories if needed."""
+
     def list_files_recursive(self, remote_dir: str) -> list[str]:
         """List regular file paths under a remote directory."""
 
@@ -124,6 +127,22 @@ class ParamikoTransport:
         """Download and return raw bytes of a remote regular file."""
         with self._sftp.open(remote_path, "rb") as remote_file:
             return bytes(remote_file.read())
+
+    def _mkdir_p(self, remote_dir: str) -> None:
+        parts = [p for p in remote_dir.split("/") if p]
+        current = "/" if remote_dir.startswith("/") else ""
+        for part in parts:
+            current = posixpath.join(current, part) if current else part
+            if not self.is_dir(current):
+                self._sftp.mkdir(current)
+
+    def write_bytes(self, remote_path: str, data: bytes) -> None:
+        """Upload raw bytes to a remote file, creating parent directories first."""
+        parent = posixpath.dirname(remote_path)
+        if parent:
+            self._mkdir_p(parent)
+        with self._sftp.open(remote_path, "wb") as remote_file:
+            remote_file.write(data)
 
     def list_files_recursive(self, remote_dir: str) -> list[str]:
         """Recursively list regular files under remote_dir (ignoring sockets/special files)."""
