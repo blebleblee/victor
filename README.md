@@ -26,6 +26,14 @@ uv run victor doctor
 
 # Or install CLI globally from a release wheel
 uv tool install victor-*.whl
+
+# Or install self-contained RPM on SLES 15 (no system Python >=3.12 needed)
+zypper addrepo https://<git-host>/api/packages/<owner>/rpm.repo
+zypper --gpg-auto-import-keys refresh
+zypper install victor
+
+# Or extract the standalone Linux x86_64 tarball anywhere
+tar -xzf victor-*-linux-x86_64.tar.gz && ./victor/bin/victor version
 ```
 
 ## Quality Gates

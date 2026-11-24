@@ -38,15 +38,15 @@ ln -s "../../python/bin/python${PY_VER}" "$BUNDLE_ROOT/venv/bin/python${PY_VER}"
 ln -s "python${PY_VER}" "$BUNDLE_ROOT/venv/bin/python3"
 ln -s "python${PY_VER}" "$BUNDLE_ROOT/venv/bin/python"
 
-# Use `python -I` instead of exporting PYTHONHOME/PYTHONPATH so child tools (git, ssh,
-# ProxyCommand scripts, nmap, docker) inherit a clean host environment (X2).
+# Use `python -I` + `site.addsitedir` instead of exporting PYTHONHOME/PYTHONPATH so
+# child tools (git, ssh, ProxyCommand scripts, nmap, docker) inherit a clean env (X2, R2).
 cat << EOF > "$BUNDLE_ROOT/bin/victor"
 #!/bin/sh
 set -eu
 SCRIPT_PATH=\$(readlink -f "\$0")
 BIN_DIR=\$(dirname "\$SCRIPT_PATH")
 BASE_DIR=\$(dirname "\$BIN_DIR")
-exec "\$BASE_DIR/python/bin/python${PY_VER}" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "victor"; from victor.cli import app; sys.exit(app())' "\$BASE_DIR/venv/lib/python${PY_VER}/site-packages" "\$@"
+exec "\$BASE_DIR/python/bin/python${PY_VER}" -I -c 'import site, sys; site.addsitedir(sys.argv.pop(1)); sys.argv[0] = "victor"; from victor.cli import app; sys.exit(app())' "\$BASE_DIR/venv/lib/python${PY_VER}/site-packages" "\$@"
 EOF
 chmod 0755 "$BUNDLE_ROOT/bin/victor"
 

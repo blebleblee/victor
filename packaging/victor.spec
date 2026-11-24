@@ -1,5 +1,6 @@
 %global _build_id_links none
 %global debug_package %{nil}
+%global __os_install_post %{nil}
 
 Name:           victor
 Version:        %{victor_version}
