@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import ipaddress
 import os
 import posixpath
+import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -284,6 +287,46 @@ def _default_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
+def _build_files_tar(entries: list[tuple[str, bytes]]) -> bytes:
+    """Build an in-memory uncompressed tar archive from `(arcname, data)` pairs."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for arcname, data in entries:
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(data)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _build_stage_tar(stage_dir: Path) -> bytes:
+    """Package all regular staged files into an in-memory tar archive."""
+    entries = [
+        (file_path.relative_to(stage_dir).as_posix(), file_path.read_bytes())
+        for file_path in sorted(stage_dir.rglob("*"))
+        if file_path.is_file()
+    ]
+    return _build_files_tar(entries)
+
+
+def _run_command_with_stdin(
+    runner: LocalCommandRunner,
+    cmd: list[str],
+    *,
+    stdin_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run `cmd`, streaming `stdin_bytes` when executing via the real `_default_runner`."""
+    if runner is _default_runner and stdin_bytes is not None:
+        raw = subprocess.run(cmd, input=stdin_bytes, capture_output=True, check=False)
+        return subprocess.CompletedProcess(
+            cmd,
+            raw.returncode,
+            stdout=raw.stdout.decode("utf-8", errors="replace"),
+            stderr=raw.stderr.decode("utf-8", errors="replace"),
+        )
+    return runner(cmd)
+
+
 def _self_audit_generated(
     *,
     config: VictorConfig,
@@ -538,6 +581,12 @@ def _run_native_or_docker_validators(
                 )
 
             # 1. named-checkconf & named-checkzone
+            stage_tar: bytes | None = None
+            if (not local_named or (server_cfg.role == "primary" and not local_checkzone)) and (
+                docker_ok and docker_bin is not None
+            ):
+                stage_tar = _build_stage_tar(srv_stage)
+
             if local_named:
                 if is_root or local_named_conf is None:
                     cmd = [local_named, "-t", str(srv_stage), server_cfg.paths.named_conf]
@@ -558,15 +607,19 @@ def _run_native_or_docker_validators(
                     docker_bin,
                     "run",
                     "--rm",
-                    "-v",
-                    f"{srv_stage}:/stage:ro",
+                    "-i",
+                    "--entrypoint",
+                    "sh",
                     bind9_image,
-                    "named-checkconf",
-                    "-t",
-                    "/stage",
-                    server_cfg.paths.named_conf,
+                    "-c",
+                    (
+                        "mkdir -p /tmp/victor-stage && "
+                        "tar -xf - -C /tmp/victor-stage && "
+                        f"exec named-checkconf -t /tmp/victor-stage "
+                        f"{shlex.quote(server_cfg.paths.named_conf)}"
+                    ),
                 ]
-                proc = runner(cmd)
+                proc = _run_command_with_stdin(runner, cmd, stdin_bytes=stage_tar)
                 results.append(
                     ValidationCheckResult(
                         name="named-checkconf",
@@ -595,18 +648,25 @@ def _run_native_or_docker_validators(
                             )
                         elif docker_ok and docker_bin is not None:
                             rel_zone = z_file.relative_to(srv_stage).as_posix()
-                            proc = runner(
+                            proc = _run_command_with_stdin(
+                                runner,
                                 [
                                     docker_bin,
                                     "run",
                                     "--rm",
-                                    "-v",
-                                    f"{srv_stage}:/stage:ro",
+                                    "-i",
+                                    "--entrypoint",
+                                    "sh",
                                     bind9_image,
-                                    "named-checkzone",
-                                    zone_origin,
-                                    f"/stage/{rel_zone}",
-                                ]
+                                    "-c",
+                                    (
+                                        "mkdir -p /tmp/victor-stage && "
+                                        "tar -xf - -C /tmp/victor-stage && "
+                                        f"exec named-checkzone {shlex.quote(zone_origin)} "
+                                        f"{shlex.quote('/tmp/victor-stage/' + rel_zone)}"
+                                    ),
+                                ],
+                                stdin_bytes=stage_tar,
                             )
                             results.append(
                                 ValidationCheckResult(
@@ -635,22 +695,32 @@ def _run_native_or_docker_validators(
                     )
                 )
             elif docker_ok and docker_bin is not None:
-                docker_cmd = [
-                    docker_bin,
-                    "run",
-                    "--rm",
-                    "--entrypoint",
-                    "dhcpd",
-                    "-v",
-                    f"{dhcpd_stage_path}:{server_cfg.paths.dhcpd_conf}:ro",
-                ]
+                dhcp_entries: list[tuple[str, bytes]] = []
+                if dhcpd_stage_path.is_file():
+                    dhcp_entries.append(
+                        (server_cfg.paths.dhcpd_conf.lstrip("/"), dhcpd_stage_path.read_bytes())
+                    )
                 key_inc = inventory.network.dhcp.ddns_key_include
                 if key_inc:
                     staged_key = srv_stage / key_inc.lstrip("/")
                     if staged_key.is_file():
-                        docker_cmd.extend(["-v", f"{staged_key}:{key_inc}:ro"])
-                docker_cmd.extend([dhcpd_image, "-t", "-cf", server_cfg.paths.dhcpd_conf])
-                proc = runner(docker_cmd)
+                        dhcp_entries.append((key_inc.lstrip("/"), staged_key.read_bytes()))
+                dhcp_tar = _build_files_tar(dhcp_entries)
+                docker_cmd = [
+                    docker_bin,
+                    "run",
+                    "--rm",
+                    "-i",
+                    "--entrypoint",
+                    "sh",
+                    dhcpd_image,
+                    "-c",
+                    (
+                        "tar -xf - -C / && "
+                        f"exec dhcpd -t -cf {shlex.quote(server_cfg.paths.dhcpd_conf)}"
+                    ),
+                ]
+                proc = _run_command_with_stdin(runner, docker_cmd, stdin_bytes=dhcp_tar)
                 results.append(
                     ValidationCheckResult(
                         name="dhcpd -t",

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import ipaddress
 import subprocess
+import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -332,3 +335,53 @@ def test_build_output_dir_preserves_unrelated_files(tmp_path: Path) -> None:
     )
     assert keep_file.read_text(encoding="utf-8") == "do not wipe\n"
     assert not (tmp_path / "secondary").exists()
+
+
+def test_docker_validation_streams_tar_without_bind_mounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_inventory(tmp_path)
+    monkeypatch.setattr(
+        "victor.build.shutil.which",
+        lambda name: "/usr/bin/docker" if name == "docker" else None,
+    )
+
+    docker_runs: list[tuple[list[str], list[str]]] = []
+
+    def _fake_subprocess_run(
+        cmd: list[str],
+        *,
+        input: bytes | None = None,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[Any]:
+        if len(cmd) >= 2 and cmd[1] == "info":
+            return subprocess.CompletedProcess(cmd, 0, "26.1.0\n" if text else b"26.1.0\n", b"")
+        assert input is not None, f"Expected tar stream on stdin for {cmd}"
+        with tarfile.open(fileobj=io.BytesIO(input), mode="r:") as tf:
+            names = tf.getnames()
+        docker_runs.append((list(cmd), names))
+        return subprocess.CompletedProcess(cmd, 0, b"OK\n", b"")
+
+    monkeypatch.setattr("victor.build.subprocess.run", _fake_subprocess_run)
+
+    manifest = build_configs(
+        _config(),
+        base_dir=tmp_path,
+        validate=True,
+        require_validation=True,
+    )
+    assert any(v.backend == "docker" and v.status == "pass" for v in manifest.validations)
+    assert docker_runs
+    for cmd, tar_names in docker_runs:
+        assert "-v" not in cmd
+        assert "-i" in cmd
+        assert "--entrypoint" in cmd
+        ep_idx = cmd.index("--entrypoint")
+        assert cmd[ep_idx + 1] == "sh"
+        assert any(name.endswith(".conf") or name.endswith(".zone") for name in tar_names)
+    shell_cmds = [cmd[-1] for cmd, _ in docker_runs]
+    assert any("named-checkconf -t /tmp/victor-stage" in c for c in shell_cmds)
+    assert any("named-checkzone home.arpa" in c for c in shell_cmds)
+    assert any("dhcpd -t -cf" in c for c in shell_cmds)

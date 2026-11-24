@@ -15,10 +15,10 @@ This guide walks through setting up **Victor** for a dual-server SLES 15 homelab
 
 ### Target SLES 15 Servers (Primary & Secondary NUC)
 If Victor connects as a non-root SSH user with `use_sudo: true`:
-- Single commands run as `sudo -n <command>` (including `rndc`, `named-checkconf`, `named-checkzone`, `dhcpd`, `systemctl`, `ss`, `cp`, `rm`, `base64`, `test`, `find`).
+- Single commands run as `sudo -n <command>` (including `rndc`, `named-checkconf`, `named-checkzone`, `dhcpd`, `systemctl`, `ss`, `cp`, `rm`, `base64`, `find`).
 - Compound commands containing shell operators (`&&`, `||`, `;`, `|`, `>`, `<`, `*`, `$`) run as `sudo -n sh -c '...'`.
 
-Verify the exact binary paths on your SLES 15 servers (`command -v sh cp rm base64 test find rndc named-checkconf named-checkzone dhcpd systemctl ss`) and configure `/etc/sudoers.d/victor` accordingly:
+Verify the exact binary paths on your SLES 15 servers (`command -v sh cp rm base64 find rndc named-checkconf named-checkzone dhcpd systemctl ss`) and configure `/etc/sudoers.d/victor` accordingly:
 
 ```sudoers
 # /etc/sudoers.d/victor
@@ -35,8 +35,6 @@ victor ALL=(root) NOPASSWD: \
   /usr/bin/rm -f *, \
   /usr/bin/rm -rf /tmp/victor-stage.*, \
   /usr/bin/base64 *, \
-  /usr/bin/test -e *, \
-  /usr/bin/test -d *, \
   /usr/bin/find /etc/named.d *, \
   /usr/bin/find /var/lib/named *, \
   /usr/sbin/ss -tulnp, \
@@ -60,6 +58,13 @@ git init
 victor init .
 ```
 
+To install directly on SLES 15 from the Gitea RPM registry (self-contained Python 3.12 bundle under `/usr/lib/victor`, zero system Python dependencies):
+
+```bash
+zypper addrepo https://<git-host>/api/packages/<owner>/rpm.repo
+zypper install victor
+```
+
 (`victor init` creates `.gitignore`, `victor.example.yaml`, `victor.yaml`, `snapshots/`, `inventory/`, and `generated/`.)
 
 Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP. To accept an unknown host key on first connect (not recommended for production), set `strict_host_key_checking: false` under the server entry; otherwise populate `~/.ssh/known_hosts` with `ssh-keyscan` first. Each server also supports `command_timeout` (default `60` seconds), an inactivity (quiet-time) limit applied to SSH command and SFTP channel reads.
@@ -79,6 +84,8 @@ Pull a safe snapshot from both servers (Victor automatically runs `rndc freeze`/
 ```bash
 victor pull --commit
 ```
+
+By default `victor pull` exits non-zero without advancing `snapshots/LATEST` (or committing) if any server fails completely; pass `--allow-partial` to accept and advance `LATEST` for a partial multi-server pull when at least one server succeeds.
 
 Audit the pulled configs offline (and optionally run live remote checks with `--live`):
 

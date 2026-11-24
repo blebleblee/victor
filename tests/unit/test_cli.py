@@ -348,6 +348,39 @@ servers:
     monkeypatch.setattr("victor.cli.subprocess.run", _fail_git)
     assert runner.invoke(app, ["pull", "--config", str(cfg_path), "--commit"]).exit_code == 1
 
+    # Partial server failure exits 1 without --allow-partial and succeeds with it (W1).
+    partial_pull = PullManifest(
+        snapshot_id="20261124T200500Z",
+        created_at="2026-11-24T20:05:00+00:00",
+        servers={
+            "primary": ServerSnapshot(
+                server_name="primary",
+                role="primary",
+                host="192.168.0.2",
+                error="timed out",
+                warnings=["Pull failed for server 'primary': timed out"],
+            ),
+            "secondary": ServerSnapshot(
+                server_name="secondary",
+                role="secondary",
+                host="192.168.0.3",
+                files=[],
+            ),
+        },
+    )
+    monkeypatch.setattr("victor.cli.pull_snapshots", lambda *a, **kw: partial_pull)
+    monkeypatch.setattr("victor.cli.subprocess.run", _ok_git)
+    git_calls.clear()
+    partial_fail = runner.invoke(app, ["pull", "--config", str(cfg_path), "--commit"])
+    assert partial_fail.exit_code == 1
+    assert "--allow-partial" in partial_fail.stdout
+    assert git_calls == []
+    partial_ok = runner.invoke(
+        app, ["pull", "--config", str(cfg_path), "--allow-partial", "--commit"]
+    )
+    assert partial_ok.exit_code == 0
+    assert len(git_calls) == 2
+
     def _fail_pull(*a: object, **kw: object) -> None:
         raise OSError("ssh down")
 

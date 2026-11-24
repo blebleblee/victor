@@ -272,6 +272,7 @@ def pull_snapshots(
     base_dir: Path,
     server_filter: str | None = None,
     freeze_ddns: bool = True,
+    allow_partial: bool = False,
     transport_factory: TransportFactory | None = None,
     now: datetime | None = None,
 ) -> PullManifest:
@@ -323,6 +324,8 @@ def pull_snapshots(
         manifest.model_dump_json(indent=2) + "\n",
         encoding="utf-8",
     )
-    if any(snap.error is None for snap in manifest.servers.values()):
+    has_failure = any(snap.error is not None for snap in manifest.servers.values())
+    has_success = any(snap.error is None for snap in manifest.servers.values())
+    if (not has_failure and manifest.servers) or (allow_partial and has_success):
         (snapshots_base / "LATEST").write_text(f"{timestamp}\n", encoding="utf-8")
     return manifest

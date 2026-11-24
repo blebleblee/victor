@@ -5,12 +5,9 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-
 jobs:
-  build-and-release:
-    name: Build & Publish GitHub Release
+  quality-and-wheel:
+    name: Quality Gates & Wheel Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,13 +15,13 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Set up Python
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --locked || uv sync
+        run: uv sync --locked
 
       - name: Run quality gates and unit tests
         run: |
@@ -33,16 +30,168 @@ jobs:
           uv run mypy src tests
           uv run pytest tests/unit -v
 
-      - name: Build release distributions
+      - name: Build Python wheel & sdist and verify CLI
         run: |
           uv build
-          sha256sum dist/* > dist/SHA256SUMS.txt
+          uv run --no-project --with dist/*.whl victor version
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload wheel and sdist artifacts
+        uses: actions/upload-artifact@v4
         with:
-          generate_release_notes: true
-          files: |
-            dist/*.whl
-            dist/*.tar.gz
-            dist/SHA256SUMS.txt
+          name: python-dist
+          path: dist/
+
+  sles-rpm-and-bundle:
+    name: Build SLES 15 Self-Contained Bundle & RPM
+    runs-on: ubuntu-latest
+    needs: quality-and-wheel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Build self-contained tarball and RPM inside SLES 15 container
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p release-assets
+          chmod +x packaging/build-sles-bundle.sh
+          CID=$(docker create registry.suse.com/bci/bci-base:15.5 /bin/sh /work/packaging/build-sles-bundle.sh "$VERSION")
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          docker cp . "$CID":/work
+          docker start -a "$CID"
+          docker cp "$CID":/out/. release-assets/
+          ls -lh release-assets/
+
+      - name: Upload SLES RPM & bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sles-assets
+          path: release-assets/
+
+  publish-gitea-release:
+    name: Sign RPM & Publish Gitea Release + Package Registry
+    runs-on: ubuntu-latest
+    needs: [quality-and-wheel, sles-rpm-and-bundle]
+    steps:
+      - name: Download Python distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: upload
+
+      - name: Download SLES RPM & tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: sles-assets
+          path: upload
+
+      - name: Optionally GPG-sign RPM if RPM_GPG_PRIVATE_KEY secret is set
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+        run: |
+          set -eu
+          if [ -z "${RPM_GPG_PRIVATE_KEY:-}" ]; then
+            echo "RPM_GPG_PRIVATE_KEY is not set; skipping RPM GPG signature."
+            exit 0
+          fi
+          mkdir -p gpg-work
+          printf '%s\n' "$RPM_GPG_PRIVATE_KEY" > gpg-work/key.asc
+          printf '%s' "${RPM_GPG_PASSPHRASE:-}" > gpg-work/pass.txt
+          cat << 'EOF' > gpg-work/sign.sh
+          set -eu
+          zypper --non-interactive install --no-recommends rpm gpg2
+          export GNUPGHOME=/tmp/gnupg
+          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+          gpg --batch --import /work/gpg-work/key.asc
+          KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
+          echo "%_signature gpg" > ~/.rpmmacros
+          echo "%_gpg_name $KEY_ID" >> ~/.rpmmacros
+          if [ -s /work/gpg-work/pass.txt ]; then
+            PASS_FILE=/work/gpg-work/pass.txt
+            echo '%__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file '"$PASS_FILE"' --no-secmem-warning -u "%{_gpg_name}" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}' >> ~/.rpmmacros
+          else
+            echo '%__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --no-secmem-warning -u "%{_gpg_name}" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}' >> ~/.rpmmacros
+          fi
+          rpmsign --addsign /work/upload/*.rpm
+          EOF
+          CID=$(docker create registry.suse.com/bci/bci-base:15.5 /bin/sh /work/gpg-work/sign.sh)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true; rm -rf gpg-work' EXIT
+          docker cp . "$CID":/work
+          docker start -a "$CID"
+          docker cp "$CID":/work/upload/. upload/
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd upload
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish RPM to Gitea Package Registry
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN || github.token }}
+        run: |
+          set -eu
+          for rpm_file in upload/*.rpm; do
+            curl --fail-with-body -sS \
+              -u "${GITHUB_REPOSITORY_OWNER}:${GITEA_TOKEN}" \
+              --upload-file "$rpm_file" \
+              "${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/rpm/upload"
+          done
+
+      - name: Create or Update Gitea Release and Upload Assets
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN || github.token }}
+        run: |
+          set -eu
+          API_BASE="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}"
+          TAG="${GITHUB_REF_NAME}"
+          PRERELEASE=false
+          case "$TAG" in
+            *-*) PRERELEASE=true ;;
+          esac
+
+          BODY=$(cat << EOF
+          Self-contained SLES 15 RPM, relocatable Linux x86_64 tarball, and Python wheel for \`${TAG}\`.
+
+          - **SLES 15 RPM registry:**
+            \`\`\`bash
+            zypper addrepo ${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/rpm.repo
+            zypper install victor
+            \`\`\`
+          EOF
+          )
+
+          PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[1], "body": sys.argv[2], "draft": False, "prerelease": sys.argv[3] == "true"}))' "$TAG" "$BODY" "$PRERELEASE")
+
+          RESP=$(curl -sS -w '\n%{http_code}' \
+            -H "Authorization: token ${GITEA_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            "${API_BASE}/releases")
+          CODE=$(printf '%s\n' "$RESP" | tail -n1)
+          JSON_BODY=$(printf '%s\n' "$RESP" | sed '$d')
+
+          if [ "$CODE" = "409" ]; then
+            JSON_BODY=$(curl --fail -sS \
+              -H "Authorization: token ${GITEA_TOKEN}" \
+              "${API_BASE}/releases/tags/${TAG}")
+          elif [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
+            echo "Release creation failed (HTTP $CODE): $JSON_BODY" >&2
+            exit 1
+          fi
+
+          RELEASE_ID=$(printf '%s' "$JSON_BODY" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+          for asset in upload/*; do
+            NAME=$(basename "$asset")
+            curl --fail-with-body -sS \
+              -H "Authorization: token ${GITEA_TOKEN}" \
+              -F "attachment=@${asset}" \
+              "${API_BASE}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
+            echo "Uploaded $NAME to release $TAG"
+          done

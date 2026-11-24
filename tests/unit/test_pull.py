@@ -325,6 +325,15 @@ def test_pull_handles_stat_timeout_per_file_and_per_server(tmp_path: Path) -> No
     assert manifest_2.servers["secondary"].error is None
     assert any(f.remote_path == "/etc/named.conf" for f in manifest_2.servers["secondary"].files)
     assert (sub_dir / "snapshots" / manifest_2.snapshot_id / "manifest.json").is_file()
+    assert not (sub_dir / "snapshots" / "LATEST").exists()
+
+    # With allow_partial=True, LATEST advances to the partial snapshot (W1).
+    manifest_partial = pull_snapshots(
+        _sample_config(),
+        base_dir=sub_dir,
+        allow_partial=True,
+        transport_factory=factory_srv_err,
+    )
     assert (sub_dir / "snapshots" / "LATEST").read_text(encoding="utf-8").strip() == (
-        manifest_2.snapshot_id
+        manifest_partial.snapshot_id
     )

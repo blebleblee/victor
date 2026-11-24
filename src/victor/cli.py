@@ -248,6 +248,13 @@ def pull(
         bool,
         typer.Option("--commit", help="Stage and commit the pulled snapshot to Git."),
     ] = False,
+    allow_partial: Annotated[
+        bool,
+        typer.Option(
+            "--allow-partial",
+            help="Update LATEST, commit, and exit 0 even if one server fails.",
+        ),
+    ] = False,
 ) -> None:
     """Pull BIND9, ISC DHCP, and neighbor state from servers over SSH."""
     cfg_path = config.resolve()
@@ -268,6 +275,7 @@ def pull(
             base_dir=cfg_path.parent,
             server_filter=server,
             freeze_ddns=not no_freeze,
+            allow_partial=allow_partial,
         )
     except (OSError, paramiko.SSHException) as exc:
         console.print(f"[red]Pull error:[/red] {exc}")
@@ -294,8 +302,16 @@ def pull(
         for warn in snap.warnings:
             console.print(f"[yellow][{name}] {warn}[/yellow]")
 
-    if manifest.servers and all(snap.error is not None for snap in manifest.servers.values()):
-        console.print("[red]Pull failed for all target servers.[/red]")
+    failed_servers = [name for name, snap in manifest.servers.items() if snap.error is not None]
+    if failed_servers and (not allow_partial or len(failed_servers) == len(manifest.servers)):
+        if allow_partial:
+            console.print("[red]Pull failed for all target servers.[/red]")
+        else:
+            joined = ", ".join(failed_servers)
+            console.print(
+                f"[red]Pull failed for server(s): {joined}.[/red] "
+                "Re-run with --allow-partial to keep a partial snapshot."
+            )
         raise typer.Exit(code=1)
 
     if commit:

@@ -1,0 +1,21 @@
+# /etc/sudoers.d/victor
+# Restrict the victor SSH user to a dedicated SSH key in ~/.ssh/authorized_keys
+# (from="...",no-port-forwarding,no-X11-forwarding,no-agent-forwarding).
+victor ALL=(root) NOPASSWD: \
+  /usr/sbin/rndc freeze *, \
+  /usr/sbin/rndc thaw *, \
+  /usr/sbin/named-checkconf *, \
+  /usr/sbin/named-checkzone *, \
+  /usr/sbin/dhcpd -t *, \
+  /usr/bin/systemctl is-active *, \
+  /usr/bin/systemctl reload-or-restart named.service, \
+  /usr/bin/systemctl restart dhcpd.service, \
+  /usr/bin/cp *, \
+  /usr/bin/rm -f *, \
+  /usr/bin/rm -rf /tmp/victor-stage.*, \
+  /usr/bin/base64 *, \
+  /usr/bin/find /etc/named.d *, \
+  /usr/bin/find /var/lib/named *, \
+  /usr/sbin/ss -tulnp, \
+  /bin/sh -c *, \
+  /usr/bin/sh -c *
