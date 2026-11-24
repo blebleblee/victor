@@ -71,7 +71,13 @@ jobs:
           printf '%s' "${RPM_GPG_PASSPHRASE:-}" > gpg-work/pass.txt
           cat << 'EOF' > gpg-work/sign.sh
           set -eu
-          zypper --non-interactive install --no-recommends rpm gpg2
+          rm -f /usr/lib/zypp/plugins/services/container-suseconnect*
+          rc=0
+          zypper --non-interactive install --no-recommends rpm gpg2 || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 106 ]; then
+            exit "$rc"
+          fi
+          command -v rpmsign gpg >/dev/null
           export GNUPGHOME=/tmp/gnupg
           mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
           gpg --batch --import /work/gpg-work/key.asc
@@ -100,7 +106,7 @@ jobs:
 
       - name: Publish RPM to Gitea Package Registry
         env:
-          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN || github.token }}
+          GITEA_TOKEN: ${{ secrets.VICTOR_RELEASE_TOKEN || github.token }}
         run: |
           set -eu
           for rpm_file in upload/*.rpm; do
@@ -119,7 +125,7 @@ jobs:
 
       - name: Create or Update Gitea Release and Upload Assets
         env:
-          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN || github.token }}
+          GITEA_TOKEN: ${{ secrets.VICTOR_RELEASE_TOKEN || github.token }}
         run: |
           set -eu
           API_BASE="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}"

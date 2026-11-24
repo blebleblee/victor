@@ -10,8 +10,16 @@ UV_VERSION="0.13.9"
 UV_SHA256="a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
 UV_TGZ="uv-x86_64-unknown-linux-gnu.tar.gz"
 
+# Disable container-suseconnect SCC service plugin and allow zypper exit 106
+# (ZYPPER_EXIT_INF_REPOS_SKIPPED) on unregistered build hosts.
+rm -f /usr/lib/zypp/plugins/services/container-suseconnect*
+rc=0
 zypper --non-interactive install --no-recommends \
-  curl tar gzip rpm-build findutils
+  curl tar gzip rpm-build findutils || rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 106 ]; then
+  exit "$rc"
+fi
+command -v curl tar gzip rpmbuild sha256sum >/dev/null
 
 curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_TGZ}" -o "/tmp/${UV_TGZ}"
 printf '%s  %s\n' "$UV_SHA256" "/tmp/${UV_TGZ}" | sha256sum -c -

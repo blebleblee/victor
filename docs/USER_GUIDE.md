@@ -58,7 +58,7 @@ git init
 victor init .
 ```
 
-To install directly on SLES 15 from the Gitea RPM registry (self-contained Python 3.12 bundle under `/usr/lib/victor`, zero system Python dependencies). On the first install, trust the Gitea repository signing key with `--gpg-auto-import-keys` (or accept it interactively when prompted), or extract the standalone `victor-*-linux-x86_64.tar.gz` release tarball:
+To install directly on SLES 15 from the Gitea RPM registry (self-contained Python 3.12 bundle under `/usr/lib/victor`, zero system Python dependencies). On the first install, trust the Gitea repository signing key with `--gpg-auto-import-keys` (or accept it interactively when prompted; if individual RPM signing is disabled, `zypper` verifies packages through the signed repository metadata over HTTPS), or extract the standalone `victor-*-linux-x86_64.tar.gz` release tarball:
 
 ```bash
 zypper addrepo https://<git-host>/api/packages/<owner>/rpm.repo
