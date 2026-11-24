@@ -27,10 +27,14 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
     executed_cmds: list[str] = []
 
     events: list[str] = []
+    timeouts_seen: list[float | None] = []
 
     class _FakeChannel:
         def __init__(self, rc: int) -> None:
             self._rc = rc
+
+        def settimeout(self, timeout: float | None) -> None:
+            timeouts_seen.append(timeout)
 
         def recv_exit_status(self) -> int:
             events.append("recv_exit_status")
@@ -74,8 +78,11 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
         def open_sftp(self) -> _FakeSftp:
             return _FakeSftp()
 
-        def exec_command(self, cmd: str) -> tuple[None, _FakeStream, _FakeStream]:
+        def exec_command(
+            self, cmd: str, timeout: float | None = None
+        ) -> tuple[None, _FakeStream, _FakeStream]:
             executed_cmds.append(cmd)
+            timeouts_seen.append(timeout)
             if cmd.startswith("sudo -n test -e "):
                 return None, _FakeStream(b"", 0), _FakeStream(b"")
             if cmd.startswith("sudo -n test -d "):
@@ -93,7 +100,7 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
     monkeypatch.setattr(paramiko, "SSHClient", _FakeSSHClient)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
-    srv = ServerConfig(role="primary", host="192.168.0.2", use_sudo=True)
+    srv = ServerConfig(role="primary", host="192.168.0.2", use_sudo=True, command_timeout=42.0)
     tr = ParamikoTransport(srv)
 
     assert recorded_policies == [paramiko.RejectPolicy]
@@ -102,4 +109,5 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
     assert tr.list_files_recursive("/etc/named.d") == ["/etc/named.d/zones.conf"]
     # Verify streams are drained BEFORE recv_exit_status() (prevents SSH window hang, N5)
     assert events[:3] == ["stream.read", "stream.read", "recv_exit_status"]
+    assert all(t == 42.0 for t in timeouts_seen)
     tr.close()

@@ -100,8 +100,17 @@ def _resolve_ssh_options(
 class ParamikoTransport:
     """SSH/SFTP client backed by Paramiko with strict known_hosts checking by default."""
 
-    def __init__(self, server: ServerConfig, *, timeout: float = 15.0) -> None:
+    def __init__(
+        self,
+        server: ServerConfig,
+        *,
+        timeout: float = 15.0,
+        command_timeout: float | None = None,
+    ) -> None:
         self._server = server
+        self._command_timeout = (
+            command_timeout if command_timeout is not None else server.command_timeout
+        )
         self._client = paramiko.SSHClient()
         self._client.load_system_host_keys()
         user_known_hosts = Path.home() / ".ssh" / "known_hosts"
@@ -128,9 +137,12 @@ class ParamikoTransport:
         self._sftp = self._client.open_sftp()
 
     def run(self, command: str, *, sudo: bool = False) -> CommandResult:
-        """Execute a command over SSH, draining streams before waiting for exit status."""
+        """Execute a command over SSH, draining streams with a command timeout."""
         full_cmd = _format_sudo_command(command) if (sudo and self._server.use_sudo) else command
-        _, stdout_stream, stderr_stream = self._client.exec_command(full_cmd)
+        _, stdout_stream, stderr_stream = self._client.exec_command(
+            full_cmd, timeout=self._command_timeout
+        )
+        stdout_stream.channel.settimeout(self._command_timeout)
         # Drain stdout & stderr concurrently before recv_exit_status() to prevent SSH window hang.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             out_fut = pool.submit(stdout_stream.read)

@@ -40,6 +40,11 @@ class ServerConfig(BaseModel):
         default=True,
         description="Reject unknown SSH host keys not present in known_hosts",
     )
+    command_timeout: float = Field(
+        default=60.0,
+        ge=1.0,
+        description="Timeout in seconds for individual remote SSH commands",
+    )
     adguard_host: str = Field(default="127.0.0.1")
     adguard_port: int = Field(default=5353, ge=1, le=65535)
     paths: ServerPaths = Field(default_factory=ServerPaths)

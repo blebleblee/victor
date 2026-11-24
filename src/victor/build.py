@@ -745,12 +745,11 @@ def build_configs(
         ),
     ]
     for rev_origin, _ in rev_specs:
-        rev_ddns = (rev_origin in ddns_set) or bool(ddns_set)
         all_zones.append(
             _ZoneDecl(
                 name=rev_origin,
                 filename=f"{rev_origin}.zone",
-                ddns_enabled=rev_ddns,
+                ddns_enabled=bool(ddns_set),
             )
         )
 
@@ -1068,8 +1067,20 @@ def build_configs(
         )
 
         # Promote only per-server output dirs and build-manifest.json into target_dir so
-        # user-supplied paths like `-o .` never lose unrelated files.
+        # user-supplied paths like `-o .` never lose unrelated files, while stale previously
+        # generated server folders listed in an older build-manifest.json are pruned.
         target_dir.mkdir(parents=True, exist_ok=True)
+        old_manifest_path = target_dir / "build-manifest.json"
+        if old_manifest_path.is_file():
+            try:
+                old_manifest = BuildManifest.model_validate_json(
+                    old_manifest_path.read_text(encoding="utf-8")
+                )
+                for old_srv in {f.server for f in old_manifest.files}:
+                    if old_srv not in config.servers:
+                        shutil.rmtree(target_dir / old_srv, ignore_errors=True)
+            except ValueError:
+                pass
         for srv_name in config.servers:
             staged_srv = stage_build_dir / srv_name
             dest_srv = target_dir / srv_name
@@ -1077,7 +1088,7 @@ def build_configs(
                 shutil.rmtree(dest_srv)
             if staged_srv.exists():
                 shutil.copytree(staged_srv, dest_srv)
-        shutil.copy2(stage_build_dir / "build-manifest.json", target_dir / "build-manifest.json")
+        shutil.copy2(stage_build_dir / "build-manifest.json", old_manifest_path)
     finally:
         shutil.rmtree(stage_build_dir, ignore_errors=True)
 

@@ -76,7 +76,10 @@ class ZoneSettings(BaseModel):
     admin_email: str | None = None
     serial: int = Field(default=1, ge=0)
     nameservers: list[str] = Field(default_factory=list)
-    ddns_enabled: bool = True
+    ddns_enabled: bool = Field(
+        default=True,
+        description="Deprecated: DDNS enablement is governed by network.ddns_zones.",
+    )
     extra_records: list[ZoneExtraRecord] = Field(default_factory=list)
 
 

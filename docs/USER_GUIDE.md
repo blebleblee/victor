@@ -44,7 +44,7 @@ victor ALL=(root) NOPASSWD: \
   /usr/bin/sh -c *
 ```
 
-> **Security Note:** Granting `sh -c *` or `cp *` is effectively root-equivalent, so restrict the `victor` SSH account to a dedicated key (`from="..."`, `no-port-forwarding`, `no-X11-forwarding`) or run Victor over root SSH from a trusted management host.
+> **Security Note:** Granting `sh -c *`, `cp *`, `rm -f *`, or `base64 *` is effectively root-equivalent (`base64` can read private keys, `rm` can delete system files), so restrict the `victor` SSH account to a dedicated key (`from="..."`, `no-port-forwarding`, `no-X11-forwarding`) or run Victor over root SSH from a trusted management host. Also update the `find /etc/named.d *` and `find /var/lib/named *` sudoers paths if you customize `named_include_dir` or `named_data_dir` in `victor.yaml`.
 > **SLES 15 Note:** SLES 15 often runs `dhcpd` chrooted under `/var/lib/dhcp/` and requires `DHCPD_INTERFACE` in `/etc/sysconfig/dhcpd`. Victor checks both standard and chrooted lease paths automatically.
 
 ---

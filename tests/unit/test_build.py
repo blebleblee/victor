@@ -310,3 +310,25 @@ def test_build_output_dir_preserves_unrelated_files(tmp_path: Path) -> None:
     assert keep_file.read_text(encoding="utf-8") == "do not wipe\n"
     assert (tmp_path / "primary" / "etc" / "named.conf").is_file()
     assert (tmp_path / "build-manifest.json").is_file()
+
+    # Removed server folder is pruned on rebuild while unrelated files remain safe (R4)
+    single_cfg = VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+            },
+            "servers": {
+                "primary": {"role": "primary", "host": "192.168.0.2"},
+            },
+        }
+    )
+    build_configs(
+        single_cfg,
+        base_dir=tmp_path,
+        output_dir=tmp_path,
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+    )
+    assert keep_file.read_text(encoding="utf-8") == "do not wipe\n"
+    assert not (tmp_path / "secondary").exists()

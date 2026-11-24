@@ -21,8 +21,8 @@ TransportFactory = Callable[[ServerConfig], RemoteTransport]
 SKIP_SUFFIXES = (".jnl", ".key", ".pem", ".pid", ".sock")
 SKIP_FILENAMES = {"rndc.key", "dhcpd.key", "ddns.key"}
 _INLINE_SECRET_RE = re.compile(
-    r'^([^#\r\n]*?\bsecret\s+)(?:"[^"\r\n]+"|[^\s;{}\r\n]+)(\s*;)',
-    re.IGNORECASE | re.MULTILINE,
+    r'(\bsecret\s+)(?:"[^"\r\n]+"|[^\s;{}\r\n]+)(\s*;)',
+    re.IGNORECASE,
 )
 
 
