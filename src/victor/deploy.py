@@ -5,7 +5,6 @@ from __future__ import annotations
 import difflib
 import hashlib
 import posixpath
-import re
 import shlex
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -82,6 +81,7 @@ def _load_verified_manifest_targets(
     *,
     generated_dir: Path,
     server_filter: str | None,
+    allow_unvalidated: bool = False,
 ) -> tuple[dict[str, list[tuple[str, bytes]]], list[str], dict[str, int]]:
     """Load and SHA-256 verify generated files against `build-manifest.json`."""
     if not generated_dir.is_dir():
@@ -97,8 +97,11 @@ def _load_verified_manifest_targets(
         )
 
     manifest = BuildManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-    if not manifest.validation_passed:
-        raise DeployError("Build manifest indicates validation did not pass; refusing to deploy.")
+    if not manifest.validation_passed and not allow_unvalidated:
+        raise DeployError(
+            "Build manifest was created without validation (--no-validate); "
+            "re-run 'victor build' or pass --allow-unvalidated."
+        )
     if any(v.status == "fail" for v in manifest.validations):
         raise DeployError("Build manifest contains failed validations; refusing to deploy.")
 
@@ -144,21 +147,56 @@ def _ordered_server_names(config: VictorConfig, selected: set[str]) -> list[str]
     return secondaries + primaries
 
 
+def _find_soa_serial_span(zone_text: str) -> tuple[int, int] | None:
+    """Locate the exact `(start, end)` character span of the SOA record's serial token."""
+    tokens: list[tuple[int, int, str]] = []
+    i = 0
+    n = len(zone_text)
+    while i < n:
+        ch = zone_text[i]
+        if ch.isspace() or ch in ("(", ")"):
+            i += 1
+            continue
+        if ch == ";":
+            nl = zone_text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if zone_text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if zone_text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            tokens.append((start, i, zone_text[start:i]))
+            continue
+        start = i
+        while i < n and not zone_text[i].isspace() and zone_text[i] not in ("(", ")", ";", '"'):
+            i += 1
+        tokens.append((start, i, zone_text[start:i]))
+
+    for idx, (_, _, val) in enumerate(tokens):
+        if val.upper() == "SOA" and idx + 3 < len(tokens):
+            serial_start, serial_end, serial_val = tokens[idx + 3]
+            if serial_val.isdigit():
+                return serial_start, serial_end
+    return None
+
+
 def _bump_zone_soa_serial(zone_text: str, *, origin: str, min_serial: int) -> str:
-    """Bump SOA serial inside `zone_text` to at least `min_serial`."""
+    """Bump the SOA record's serial token (never header comments) to at least `min_serial`."""
     parsed = parse_zone_file(zone_text, origin=origin)
     if parsed.soa is None or parsed.soa.serial >= min_serial:
         return zone_text
-    old_serial = parsed.soa.serial
-    updated = re.sub(
-        rf"\b{old_serial}\b(?=\s*;\s*serial|\s+\d|\s*\))",
-        str(min_serial),
-        zone_text,
-        count=1,
-    )
-    if updated == zone_text:
-        updated = re.sub(rf"\b{old_serial}\b", str(min_serial), zone_text, count=1)
-    return updated
+    span = _find_soa_serial_span(zone_text)
+    if span is None:
+        return zone_text
+    start, end = span
+    return f"{zone_text[:start]}{min_serial}{zone_text[end:]}"
 
 
 def _splice_live_ddns_and_serial(
@@ -454,6 +492,7 @@ def deploy_workspace(
     auto_approve: bool = False,
     freeze_ddns: bool = True,
     force_reload: bool = False,
+    allow_unvalidated: bool = False,
     smoke_domain: str = ".",
     confirm_callback: ConfirmCallback | None = None,
     transport_factory: TransportFactory | None = None,
@@ -462,7 +501,10 @@ def deploy_workspace(
     """Deploy generated BIND9 & ISC DHCP configs atomically with auto-rollback."""
     gen_root = generated_dir or (base_dir / config.workspace.generated_dir)
     targets, ddns_zones, deployed_serials = _load_verified_manifest_targets(
-        config, generated_dir=gen_root, server_filter=server_filter
+        config,
+        generated_dir=gen_root,
+        server_filter=server_filter,
+        allow_unvalidated=allow_unvalidated,
     )
     deploy_id = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
     report = DeployReport(deploy_id=deploy_id, dry_run=dry_run)
@@ -484,9 +526,10 @@ def deploy_workspace(
     backups_by_server: dict[str, tuple[str, list[str], list[str]]] = {}
     stage_dirs: dict[str, str] = {}
     final_payloads: dict[str, list[tuple[str, bytes]]] = {}
+    preview_live_files: dict[tuple[str, str], bytes] = {}
 
     try:
-        # Phase 1: Connect and compute unified diffs READ-ONLY (never freeze during dry-run/prompt).
+        # Phase 1: Connect and compute unified diffs READ-ONLY (including DDNS splice preview).
         for srv_name in ordered_names:
             srv_cfg = config.servers[srv_name]
             tr = factory(srv_cfg)
@@ -499,6 +542,28 @@ def deploy_workspace(
                 existing: bytes | None = None
                 if tr.file_exists(remote_path):
                     existing = tr.read_bytes(remote_path)
+                    preview_live_files[(srv_name, remote_path)] = existing
+
+                if (
+                    srv_cfg.role == "primary"
+                    and freeze_ddns
+                    and existing is not None
+                    and remote_path.endswith(".zone")
+                ):
+                    zone_origin = posixpath.basename(remote_path)[: -len(".zone")]
+                    if zone_origin in ddns_zones:
+                        spliced, added_cnt, new_serial = _splice_live_ddns_and_serial(
+                            generated_text=content_bytes.decode("utf-8"),
+                            live_frozen_text=existing.decode("utf-8", errors="replace"),
+                            zone_name=zone_origin,
+                            managed_hostnames=managed_hostnames,
+                        )
+                        content_bytes = spliced.encode("utf-8")
+                        deployed_serials[zone_origin] = new_serial
+                        if added_cnt > 0:
+                            srv_res.warnings.append(
+                                f"Preserved {added_cnt} live DDNS record(s) in '{zone_origin}'."
+                            )
 
                 diff = _compute_unified_diff(
                     server=srv_name,
@@ -539,7 +604,7 @@ def deploy_workspace(
             report.succeeded = True
             return report
 
-        # Phase 2: Freeze DDNS zones (forward + reverse), splice live DHCID, backup & validate.
+        # Phase 2: Freeze DDNS zones (forward + reverse), re-check for any drift since Phase 1.
         for srv_name in active_servers:
             srv_cfg = config.servers[srv_name]
             tr = transports[srv_name]
@@ -562,25 +627,49 @@ def deploy_workspace(
 
             if srv_cfg.role == "primary" and frozen_zones:
                 refreshed_payloads: list[tuple[str, bytes]] = []
+                updated_diffs: list[FileDiff] = []
+                raw_target_map = dict(targets[srv_name])
                 for remote_path, content_bytes in final_payloads[srv_name]:
                     if remote_path.endswith(".zone") and tr.file_exists(remote_path):
                         zone_origin = posixpath.basename(remote_path)[: -len(".zone")]
                         if zone_origin in frozen_zones:
                             live_bytes = tr.read_bytes(remote_path)
-                            spliced, added_cnt, new_serial = _splice_live_ddns_and_serial(
-                                generated_text=content_bytes.decode("utf-8"),
-                                live_frozen_text=live_bytes.decode("utf-8", errors="replace"),
-                                zone_name=zone_origin,
-                                managed_hostnames=managed_hostnames,
-                            )
-                            content_bytes = spliced.encode("utf-8")
-                            deployed_serials[zone_origin] = new_serial
-                            if added_cnt > 0:
-                                srv_res.warnings.append(
-                                    f"Preserved {added_cnt} live DDNS record(s) in '{zone_origin}'."
+                            if live_bytes != preview_live_files.get((srv_name, remote_path)):
+                                base_bytes = raw_target_map.get(remote_path, content_bytes)
+                                spliced, added_cnt, new_serial = _splice_live_ddns_and_serial(
+                                    generated_text=base_bytes.decode("utf-8"),
+                                    live_frozen_text=live_bytes.decode("utf-8", errors="replace"),
+                                    zone_name=zone_origin,
+                                    managed_hostnames=managed_hostnames,
                                 )
+                                new_content = spliced.encode("utf-8")
+                                deployed_serials[zone_origin] = new_serial
+                                if new_content != content_bytes:
+                                    content_bytes = new_content
+                                    updated_diffs.append(
+                                        _compute_unified_diff(
+                                            server=srv_name,
+                                            remote_path=remote_path,
+                                            existing_bytes=live_bytes,
+                                            new_bytes=content_bytes,
+                                        )
+                                    )
+                                    if added_cnt > 0:
+                                        srv_res.warnings.append(
+                                            f"Refreshed {added_cnt} frozen DDNS record(s) "
+                                            f"in '{zone_origin}'."
+                                        )
                     refreshed_payloads.append((remote_path, content_bytes))
                 final_payloads[srv_name] = refreshed_payloads
+                if (
+                    updated_diffs
+                    and not auto_approve
+                    and confirm_callback is not None
+                    and not confirm_callback(updated_diffs)
+                ):
+                    report.aborted = True
+                    report.succeeded = False
+                    return report
 
             backup_dir = f"/var/backups/victor/{deploy_id}"
             stage_dir = _create_remote_stage_dir(tr, deploy_id)

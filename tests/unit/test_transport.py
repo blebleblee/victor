@@ -26,11 +26,14 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
     recorded_policies: list[type[paramiko.MissingHostKeyPolicy]] = []
     executed_cmds: list[str] = []
 
+    events: list[str] = []
+
     class _FakeChannel:
         def __init__(self, rc: int) -> None:
             self._rc = rc
 
         def recv_exit_status(self) -> int:
+            events.append("recv_exit_status")
             return self._rc
 
     class _FakeStream:
@@ -39,6 +42,7 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
             self.channel = _FakeChannel(rc)
 
         def read(self) -> bytes:
+            events.append("stream.read")
             return self._payload
 
     class _FakeSftp:
@@ -96,4 +100,6 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
     assert tr.file_exists("/etc/named.conf") is True
     assert tr.read_bytes("/etc/named.conf") == b"secret-named-conf"
     assert tr.list_files_recursive("/etc/named.d") == ["/etc/named.d/zones.conf"]
+    # Verify streams are drained BEFORE recv_exit_status() (prevents SSH window hang, N5)
+    assert events[:3] == ["stream.read", "stream.read", "recv_exit_status"]
     tr.close()

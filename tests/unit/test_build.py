@@ -294,3 +294,19 @@ iot IN A 192.168.1.180
         tmp_path / "generated" / "primary" / "var" / "lib" / "named" / "master" / "home.arpa.zone"
     ).read_text(encoding="utf-8")
     assert "iot.sub.home.arpa." in zone_txt
+
+
+def test_build_output_dir_preserves_unrelated_files(tmp_path: Path) -> None:
+    _seed_inventory(tmp_path)
+    keep_file = tmp_path / "keep-me.txt"
+    keep_file.write_text("do not wipe\n", encoding="utf-8")
+
+    build_configs(
+        _config(),
+        base_dir=tmp_path,
+        output_dir=tmp_path,
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+    )
+    assert keep_file.read_text(encoding="utf-8") == "do not wipe\n"
+    assert (tmp_path / "primary" / "etc" / "named.conf").is_file()
+    assert (tmp_path / "build-manifest.json").is_file()

@@ -131,6 +131,19 @@ def _expected_zones(config: VictorConfig) -> list[str]:
     return zones
 
 
+def _expected_reverse_zones(config: VictorConfig) -> list[str]:
+    try:
+        net = ipaddress.IPv4Network(config.network.subnet_cidr, strict=False)
+    except ValueError:
+        return []
+    blocks = list(net.subnets(new_prefix=24)) if net.prefixlen < 24 else [net]
+    origins: list[str] = []
+    for block in blocks:
+        octets = str(block.network_address).split(".")
+        origins.append(f"{octets[2]}.{octets[1]}.{octets[0]}.in-addr.arpa")
+    return origins
+
+
 def _audit_bind_server(
     *,
     server_name: str,
@@ -229,6 +242,43 @@ def _audit_bind_server(
         target_net = ipaddress.ip_network(config.network.subnet_cidr, strict=False)
     except ValueError:
         target_net = None
+
+    for rev_zone in _expected_reverse_zones(config):
+        rz = named_cfg.zones.get(rev_zone)
+        if rz is None:
+            findings.append(
+                AuditFinding(
+                    check_id=f"bind.zone.{rev_zone}",
+                    category="bind",
+                    severity="info",
+                    server=server_name,
+                    title=f"Reverse zone '{rev_zone}' not declared in named.conf",
+                    detail="Victor generates /24 reverse PTR zones during `victor build`.",
+                )
+            )
+            continue
+        if rz.zone_type != expected_type:
+            findings.append(
+                AuditFinding(
+                    check_id=f"bind.zone.{rev_zone}.type",
+                    category="bind",
+                    severity="fail",
+                    server=server_name,
+                    title=f"Unexpected type for reverse zone '{rev_zone}'",
+                    detail=f"Found type '{rz.zone_type}', expected '{expected_type}'.",
+                )
+            )
+        else:
+            findings.append(
+                AuditFinding(
+                    check_id=f"bind.zone.{rev_zone}",
+                    category="bind",
+                    severity="pass",
+                    server=server_name,
+                    title=f"Reverse zone '{rev_zone}' declared as {expected_type}",
+                    detail=f"File: {rz.file or '(inline/none)'}",
+                )
+            )
 
     for zone_name in _expected_zones(config):
         zone = named_cfg.zones.get(zone_name)
@@ -970,10 +1020,14 @@ def _run_live_checks(
                     )
                 )
 
-            # 2. named-checkzone for primary master zones
+            # 2. named-checkzone for primary master zones (forward + declared reverse)
             named_cfg = named_configs.get(server_name)
             if server_cfg.role == "primary" and named_cfg is not None:
-                for zone_name in _expected_zones(config):
+                checkzone_targets = list(_expected_zones(config))
+                for rz in _expected_reverse_zones(config):
+                    if rz in named_cfg.zones and rz not in checkzone_targets:
+                        checkzone_targets.append(rz)
+                for zone_name in checkzone_targets:
                     z = named_cfg.zones.get(zone_name)
                     if z and z.zone_type == "master" and z.file:
                         zone_path = resolve_bind_zone_path(z.file, named_cfg.directory)
@@ -1066,8 +1120,13 @@ def _run_live_checks(
                     )
                 )
 
-            # 5. Collect local SOA per zone for AXFR replication parity check
-            for zone_name in _expected_zones(config):
+            # 5. Collect local SOA per zone (forward + declared reverse) for AXFR parity check
+            live_check_zones = list(_expected_zones(config))
+            if named_cfg is not None:
+                for rz in _expected_reverse_zones(config):
+                    if rz in named_cfg.zones and rz not in live_check_zones:
+                        live_check_zones.append(rz)
+            for zone_name in live_check_zones:
                 soa_cmd = f"dig @127.0.0.1 {shlex.quote(zone_name)} SOA +short +time=2 +tries=1"
                 soa_res = transport.run(soa_cmd)
                 if soa_res.returncode == 0 and soa_res.stdout.strip():
@@ -1076,7 +1135,11 @@ def _run_live_checks(
                         soa_serials[zone_name][server_name] = parts[2]
 
         if len(config.servers) >= 2:
-            for zone_name in _expected_zones(config):
+            sync_zones = list(_expected_zones(config))
+            for rz in _expected_reverse_zones(config):
+                if rz in soa_serials and rz not in sync_zones:
+                    sync_zones.append(rz)
+            for zone_name in sync_zones:
                 per_server = soa_serials.get(zone_name, {})
                 if len(per_server) < len(config.servers):
                     missing = sorted(set(config.servers) - set(per_server))

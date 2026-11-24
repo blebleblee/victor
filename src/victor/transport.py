@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import errno
 import os
 import posixpath
@@ -127,12 +128,18 @@ class ParamikoTransport:
         self._sftp = self._client.open_sftp()
 
     def run(self, command: str, *, sudo: bool = False) -> CommandResult:
-        """Execute a command over SSH, wrapping with sudo -n when enabled."""
+        """Execute a command over SSH, draining streams before waiting for exit status."""
         full_cmd = _format_sudo_command(command) if (sudo and self._server.use_sudo) else command
         _, stdout_stream, stderr_stream = self._client.exec_command(full_cmd)
+        # Drain stdout & stderr concurrently before recv_exit_status() to prevent SSH window hang.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            out_fut = pool.submit(stdout_stream.read)
+            err_fut = pool.submit(stderr_stream.read)
+            stdout_bytes = out_fut.result()
+            stderr_bytes = err_fut.result()
         returncode = stdout_stream.channel.recv_exit_status()
-        stdout = stdout_stream.read().decode("utf-8", errors="replace")
-        stderr = stderr_stream.read().decode("utf-8", errors="replace")
+        stdout = stdout_bytes.decode("utf-8", errors="replace")
+        stderr = stderr_bytes.decode("utf-8", errors="replace")
         return CommandResult(command=full_cmd, returncode=returncode, stdout=stdout, stderr=stderr)
 
     def file_exists(self, remote_path: str) -> bool:

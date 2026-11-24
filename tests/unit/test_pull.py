@@ -194,9 +194,14 @@ def test_pull_redacts_inline_secrets_and_skips_tsig_files(tmp_path: Path) -> Non
                 "/etc/named.conf": b'options { directory "/var/lib/named"; };\n',
                 "/etc/named.d/ddns-tsig.conf": b"secret_stuff",
                 "/etc/dhcpd.conf": (
+                    b"# secret comment should stay;\n"
                     b'key "dhcp-key" {\n'
                     b"    algorithm hmac-sha256;\n"
                     b'    secret "SUPERSECRET123";\n'
+                    b"};\n"
+                    b'key "unquoted-key" {\n'
+                    b"    algorithm hmac-sha256;\n"
+                    b"    secret pRP5FapUNquotedKey==;\n"
                     b"};\n"
                 ),
             },
@@ -216,5 +221,7 @@ def test_pull_redacts_inline_secrets_and_skips_tsig_files(tmp_path: Path) -> Non
         tmp_path / "snapshots" / manifest.snapshot_id / dhcp_entry.local_rel_path
     ).read_text(encoding="utf-8")
     assert "SUPERSECRET123" not in saved_dhcp
-    assert "<REDACTED_BY_VICTOR>" in saved_dhcp
-    assert any("Redacted 1 inline secret" in w for w in snap.warnings)
+    assert "pRP5FapUNquotedKey==" not in saved_dhcp
+    assert "# secret comment should stay;" in saved_dhcp
+    assert saved_dhcp.count("<REDACTED_BY_VICTOR>") == 2
+    assert any("Redacted 2 inline secret" in w for w in snap.warnings)

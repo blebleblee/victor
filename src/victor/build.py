@@ -527,16 +527,21 @@ def _run_native_or_docker_validators(
                 inventory=inventory,
             )
 
+            local_named_conf: Path | None = None
+            local_dhcpd_conf: Path | None = None
+            is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+            if (local_named or local_dhcpd) and not is_root:
+                local_named_conf, local_dhcpd_conf = _rewrite_paths_for_local_check(
+                    srv_stage=srv_stage,
+                    server_cfg=server_cfg,
+                    inventory=inventory,
+                )
+
             # 1. named-checkconf & named-checkzone
             if local_named:
-                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                if is_root or local_named_conf is None:
                     cmd = [local_named, "-t", str(srv_stage), server_cfg.paths.named_conf]
                 else:
-                    local_named_conf, _ = _rewrite_paths_for_local_check(
-                        srv_stage=srv_stage,
-                        server_cfg=server_cfg,
-                        inventory=inventory,
-                    )
                     cmd = [local_named, str(local_named_conf)]
                 proc = runner(cmd)
                 results.append(
@@ -616,12 +621,10 @@ def _run_native_or_docker_validators(
             # 2. dhcpd -t
             dhcpd_stage_path = srv_stage / server_cfg.paths.dhcpd_conf.lstrip("/")
             if local_dhcpd:
-                _, local_dhcpd_conf = _rewrite_paths_for_local_check(
-                    srv_stage=srv_stage,
-                    server_cfg=server_cfg,
-                    inventory=inventory,
+                target_dhcpd = (
+                    local_dhcpd_conf if local_dhcpd_conf is not None else dhcpd_stage_path
                 )
-                proc = runner([local_dhcpd, "-t", "-cf", str(local_dhcpd_conf)])
+                proc = runner([local_dhcpd, "-t", "-cf", str(target_dhcpd)])
                 results.append(
                     ValidationCheckResult(
                         name="dhcpd -t",
@@ -715,16 +718,19 @@ def build_configs(
 
     main_zone_settings = inventory.network.zones.get("main")
     lab_zone_settings = inventory.network.zones.get("lab")
-    main_ddns = (
-        main_zone_settings.ddns_enabled
-        if main_zone_settings is not None
-        else (main_domain in inventory.network.ddns_zones)
-    )
-    lab_ddns = (
-        lab_zone_settings.ddns_enabled
-        if lab_zone_settings is not None
-        else (lab_domain in inventory.network.ddns_zones)
-    )
+    ddns_set = {z.strip().rstrip(".") for z in inventory.network.ddns_zones}
+    main_ddns = main_domain in ddns_set
+    lab_ddns = lab_domain in ddns_set
+    if main_zone_settings is not None and main_zone_settings.ddns_enabled != main_ddns:
+        warnings.append(
+            f"zones.main.ddns_enabled ({main_zone_settings.ddns_enabled}) differs from "
+            f"network.ddns_zones ({inventory.network.ddns_zones}); using network.ddns_zones."
+        )
+    if lab_zone_settings is not None and lab_zone_settings.ddns_enabled != lab_ddns:
+        warnings.append(
+            f"zones.lab.ddns_enabled ({lab_zone_settings.ddns_enabled}) differs from "
+            f"network.ddns_zones ({inventory.network.ddns_zones}); using network.ddns_zones."
+        )
 
     all_zones: list[_ZoneDecl] = [
         _ZoneDecl(
@@ -739,12 +745,7 @@ def build_configs(
         ),
     ]
     for rev_origin, _ in rev_specs:
-        rev_settings = inventory.network.zones.get(rev_origin)
-        rev_ddns = (
-            rev_settings.ddns_enabled
-            if rev_settings is not None
-            else (main_ddns or lab_ddns or bool(inventory.network.ddns_zones))
-        )
+        rev_ddns = (rev_origin in ddns_set) or bool(ddns_set)
         all_zones.append(
             _ZoneDecl(
                 name=rev_origin,
@@ -779,7 +780,7 @@ def build_configs(
 
     manifest = BuildManifest(
         built_at=(now or datetime.now(UTC)).replace(microsecond=0).isoformat(),
-        validation_passed=True,
+        validation_passed=validate,
         snapshot_used=resolved_snap_id,
         ddns_zones=[z.name for z in all_zones if z.ddns_enabled],
         warnings=warnings,
@@ -1066,15 +1067,18 @@ def build_configs(
             encoding="utf-8",
         )
 
-        # Promote verified staging build into target_dir only after all checks pass.
-        had_gitkeep = (target_dir / ".gitkeep").is_file()
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        stage_build_dir.rename(target_dir)
-        if had_gitkeep:
-            (target_dir / ".gitkeep").touch()
-    except BaseException:
+        # Promote only per-server output dirs and build-manifest.json into target_dir so
+        # user-supplied paths like `-o .` never lose unrelated files.
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for srv_name in config.servers:
+            staged_srv = stage_build_dir / srv_name
+            dest_srv = target_dir / srv_name
+            if dest_srv.exists():
+                shutil.rmtree(dest_srv)
+            if staged_srv.exists():
+                shutil.copytree(staged_srv, dest_srv)
+        shutil.copy2(stage_build_dir / "build-manifest.json", target_dir / "build-manifest.json")
+    finally:
         shutil.rmtree(stage_build_dir, ignore_errors=True)
-        raise
 
     return manifest

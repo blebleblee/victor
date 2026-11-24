@@ -20,7 +20,10 @@ TransportFactory = Callable[[ServerConfig], RemoteTransport]
 # Skip binary BIND journals, sockets, and private key material so secrets never enter Git snapshots.
 SKIP_SUFFIXES = (".jnl", ".key", ".pem", ".pid", ".sock")
 SKIP_FILENAMES = {"rndc.key", "dhcpd.key", "ddns.key"}
-_INLINE_SECRET_RE = re.compile(r'(\bsecret\s+)"([^"\r\n]+)"(\s*;)', re.IGNORECASE)
+_INLINE_SECRET_RE = re.compile(
+    r'^([^#\r\n]*?\bsecret\s+)(?:"[^"\r\n]+"|[^\s;{}\r\n]+)(\s*;)',
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 class PulledFile(BaseModel):
@@ -65,7 +68,7 @@ def _redact_inline_secrets(remote_path: str, data: bytes) -> tuple[bytes, int]:
     ):
         return data, 0
     text = data.decode("utf-8", errors="replace")
-    redacted, count = _INLINE_SECRET_RE.subn(r'\1"<REDACTED_BY_VICTOR>"\3', text)
+    redacted, count = _INLINE_SECRET_RE.subn(r'\1"<REDACTED_BY_VICTOR>"\2', text)
     if count == 0:
         return data, 0
     return redacted.encode("utf-8"), count

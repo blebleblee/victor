@@ -14,10 +14,14 @@ This guide walks through setting up **Victor** for a dual-server SLES 15 homelab
 - Optional: `docker` (for container validation during `victor build`) and `nmap` (for `victor discover --scan`)
 
 ### Target SLES 15 Servers (Primary & Secondary NUC)
-If Victor connects as a non-root SSH user with `use_sudo: true`, note that compound backup/swap commands run under `sudo -n sh -c '...'` and root-only config reads fall back to `sudo -n base64` / `test` / `find`. Either connect as a dedicated automation user with scoped `sudo` or root SSH:
+If Victor connects as a non-root SSH user with `use_sudo: true`:
+- Single commands run as `sudo -n <command>` (including `rndc`, `named-checkconf`, `named-checkzone`, `dhcpd`, `systemctl`, `ss`, `cp`, `rm`, `base64`, `test`, `find`).
+- Compound commands containing shell operators (`&&`, `||`, `;`, `|`, `>`, `<`, `*`, `$`) run as `sudo -n sh -c '...'`.
+
+Verify the exact binary paths on your SLES 15 servers (`command -v sh cp rm base64 test find rndc named-checkconf named-checkzone dhcpd systemctl ss`) and configure `/etc/sudoers.d/victor` accordingly:
 
 ```sudoers
-# /etc/sudoers.d/victor (example scoped commands; avoid unrestricted wildcards on /)
+# /etc/sudoers.d/victor
 victor ALL=(root) NOPASSWD: \
   /usr/sbin/rndc freeze *, \
   /usr/sbin/rndc thaw *, \
@@ -27,11 +31,20 @@ victor ALL=(root) NOPASSWD: \
   /usr/bin/systemctl is-active *, \
   /usr/bin/systemctl reload-or-restart named.service, \
   /usr/bin/systemctl restart dhcpd.service, \
+  /usr/bin/cp *, \
+  /usr/bin/rm -f *, \
+  /usr/bin/rm -rf /tmp/victor-stage.*, \
+  /usr/bin/base64 *, \
+  /usr/bin/test -e *, \
+  /usr/bin/test -d *, \
+  /usr/bin/find /etc/named.d *, \
+  /usr/bin/find /var/lib/named *, \
   /usr/sbin/ss -tulnp, \
-  /bin/sh -c *
+  /bin/sh -c *, \
+  /usr/bin/sh -c *
 ```
 
-> **Security Note:** Granting `sh -c *` is effectively root-equivalent, so restrict the `victor` SSH account to a dedicated key (`from="..."`, `no-port-forwarding`, `no-X11-forwarding`) or run Victor over root SSH with an explicit forced-command / bastion.
+> **Security Note:** Granting `sh -c *` or `cp *` is effectively root-equivalent, so restrict the `victor` SSH account to a dedicated key (`from="..."`, `no-port-forwarding`, `no-X11-forwarding`) or run Victor over root SSH from a trusted management host.
 > **SLES 15 Note:** SLES 15 often runs `dhcpd` chrooted under `/var/lib/dhcp/` and requires `DHCPD_INTERFACE` in `/etc/sysconfig/dhcpd`. Victor checks both standard and chrooted lease paths automatically.
 
 ---
@@ -47,11 +60,11 @@ git init
 victor init .
 ```
 
-(`victor init` also creates `.gitignore` and `victor.example.yaml`.)
+(`victor init` creates `.gitignore`, `victor.example.yaml`, `victor.yaml`, `snapshots/`, `inventory/`, and `generated/`.)
 
-Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP.
+Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP. To accept an unknown host key on first connect (not recommended for production), set `strict_host_key_checking: false` under the server entry; otherwise populate `~/.ssh/known_hosts` with `ssh-keyscan` first.
 
-Verify dependencies and SSH connectivity (populate `~/.ssh/known_hosts` first with `ssh-keyscan` or an interactive `ssh` login):
+Verify dependencies and SSH connectivity:
 
 ```bash
 victor doctor --config victor.yaml
@@ -61,20 +74,20 @@ victor doctor --config victor.yaml
 
 ## 3. Pull Live Configs & Audit Current Wiring
 
-Pull a safe snapshot from both servers (Victor automatically runs `rndc freeze`/`thaw` around primary DDNS zones and skips `.jnl` and `.key` secrets):
+Pull a safe snapshot from both servers (Victor automatically runs `rndc freeze`/`thaw` around primary DDNS zones, skips `.jnl`/`.key`/`*tsig*` files, and scrubs inline `secret ...;` values):
 
 ```bash
-uv run victor pull --commit
+victor pull --commit
 ```
 
 Audit the pulled configs offline (and optionally run live remote checks with `--live`):
 
 ```bash
-uv run victor audit
-uv run victor audit --live
+victor audit
+victor audit --live
 ```
 
-Review any `FAIL` or `WARN` items (such as AdGuard forwarder port mismatches, secondary `dhcpd.conf` `mclt`/`split` bugs, or reservation drift between primary and secondary).
+Review any `FAIL` or `WARN` items (such as AdGuard forwarder port mismatches, secondary `dhcpd.conf` `mclt`/`split` bugs, `victor.yaml` vs `inventory/network.yaml` drift, or reservation drift between primary and secondary).
 
 ---
 
@@ -83,7 +96,7 @@ Review any `FAIL` or `WARN` items (such as AdGuard forwarder port mismatches, se
 Import your existing static DHCP reservations, DNS `A`/`CNAME`/extra records, dynamic pools, and SOA metadata into `inventory/*.yaml`:
 
 ```bash
-uv run victor import
+victor import
 ```
 
 > Active `DHCID` dynamic DDNS lease records are intentionally excluded from `inventory/hosts.yaml` and preserved dynamically per [ADR 0002](adr/0002-bind9-ddns-freeze-thaw.md).
@@ -101,8 +114,8 @@ victor room list
 Add or update hosts using smart room IP allocation:
 
 ```bash
-uv run victor host add workstation --mac aa:bb:cc:dd:ee:21 --room office
-uv run victor host list
+victor host add workstation --mac aa:bb:cc:dd:ee:21 --room office
+victor host list
 ```
 
 ---
@@ -112,8 +125,8 @@ uv run victor host list
 After pulling fresh leases and ARP tables (`victor pull`), reconcile unknown, returning, or offline devices:
 
 ```bash
-uv run victor discover --dry-run
-uv run victor discover            # or add --scan for active nmap sweep
+victor discover --dry-run
+victor discover            # or add --scan for active nmap sweep
 ```
 
 - Unknown devices are added with `status: pending` (never immediately altering static configs).
@@ -121,26 +134,31 @@ uv run victor discover            # or add --scan for active nmap sweep
 - Promote or retire `pending` hosts explicitly:
 
 ```bash
-uv run victor host list --status pending
-uv run victor host promote smart-tv --room living-room
-uv run victor host retire old-device
+victor host list --status pending
+victor host promote smart-tv --room living-room
+victor host retire old-device
 ```
 
 Commit `inventory/*.yaml` changes to Git and push to your Gitea remote.
 
 ---
 
-## 6. Build, Validate & Deploy Atomically
+## 6. Build, Validate & Deploy Safely
 
 Generate deterministic primary and secondary configs (`named.conf`, `/etc/named.d/victor-zones.conf`, `main`, `lab`, and `/24` reverse PTR zones, and `dhcpd.conf`):
 
 ```bash
-uv run victor build
+victor build
 ```
 
 Preview diffs against the live servers, then deploy with automatic backup, pre-flight validation, `rndc freeze/thaw`, smoke tests, and auto-rollback:
 
 ```bash
-uv run victor deploy --dry-run
-uv run victor deploy
+victor deploy --dry-run
+victor deploy
 ```
+
+Useful deploy flags:
+- `--force-reload`: back up, reload `named.service`, and restart `dhcpd.service` even if no files changed.
+- `--allow-unvalidated`: deploy a build generated with `victor build --no-validate` (blocked by default).
+- `--smoke-domain <domain>`: override the domain queried via `dig` for the AdGuard upstream smoke test (default `.`).

@@ -1,4 +1,4 @@
-# ADR 0003: Atomic SSH Deployment with Pre-Flight Checks and Auto-Rollback
+# ADR 0003: Staged SSH Deployment with Pre-Flight Checks and Auto-Rollback
 
 - **Status:** Accepted
 - **Date:** 2026-11-24
@@ -10,12 +10,12 @@ Broken DNS or DHCP configurations on a home network immediately disrupt internet
 ## Decision
 
 All deployments follow a strict transactional pipeline:
-1. Show unified diff and require confirmation unless `--yes` is passed (supports `--dry-run`, which leaves live servers and DDNS zones untouched).
-2. On servers with changed files, create timestamped backups of each target BIND9/ISC DHCP file being replaced (plus `/etc/sysconfig/dhcpd`) under `/var/backups/victor/<deploy_id>/` before modifying anything.
-3. Upload new configs to temporary staging paths (`mktemp -d /tmp/victor-stage.XXXXXX`) and run native validators (`named-checkconf`, `named-checkzone`, `dhcpd -t`) on the target servers before swapping live files.
-4. Freeze DDNS zones (both forward and reverse `.in-addr.arpa`), splice any newly created live `DHCID` records, swap files, `rndc thaw` / reload `named.service`, and restart `dhcpd.service` (secondary + primary).
-5. Run post-deploy DNS smoke queries (`dig` against primary, secondary, and external/root query via AdGuard forwarder).
-6. If any swap, reload, or smoke check fails, immediately re-freeze DDNS zones, restore backup files (bumping SOA serial if needed so secondaries re-sync), thaw zones, and reload services.
+1. Read live files read-only (including DDNS splice preview), show unified diffs, and require confirmation unless `--yes` is passed (`--dry-run` stops here without modifying servers or freezing DDNS).
+2. Skip servers with zero file changes unless `--force-reload` is passed.
+3. Freeze DDNS zones (both forward and reverse `.in-addr.arpa`), re-check/splice any live `DHCID` updates added since preview, create timestamped backups of each replaced target file (plus `/etc/sysconfig/dhcpd`) under `/var/backups/victor/<deploy_id>/`, upload staged configs via SFTP (`mktemp -d /tmp/victor-stage.XXXXXX`), and run native validators (`named-checkconf`, `named-checkzone`, `dhcpd -t`) before swapping live files.
+4. Copy staged files into live paths (secondary + primary), `rndc thaw` / reload `named.service`, and restart `dhcpd.service`.
+5. Run post-deploy DNS smoke queries (`dig` SOA against primary & secondary for forward and DDNS reverse zones, plus upstream query via AdGuard forwarder).
+6. If any swap, reload, or smoke check fails, immediately re-freeze DDNS zones, restore backup files (bumping SOA serial above the failed deploy serial so secondaries re-sync), thaw zones, and reload services.
 
 ## Consequences
 

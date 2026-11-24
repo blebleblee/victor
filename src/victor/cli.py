@@ -1153,6 +1153,13 @@ def deploy(
             help="Force backup, reload, and smoke tests even when no file diffs exist.",
         ),
     ] = False,
+    allow_unvalidated: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unvalidated",
+            help="Allow deploying builds created with --no-validate.",
+        ),
+    ] = False,
     smoke_domain: Annotated[
         str,
         typer.Option("--smoke-domain", help="Domain queried for AdGuard upstream smoke test."),
@@ -1198,6 +1205,7 @@ def deploy(
             auto_approve=yes,
             freeze_ddns=not no_freeze,
             force_reload=force_reload,
+            allow_unvalidated=allow_unvalidated,
             smoke_domain=smoke_domain,
             confirm_callback=_confirm,
         )
