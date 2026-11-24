@@ -470,9 +470,9 @@ def _rollback_server(
                                     )
                             continue
                 except (OSError, paramiko.SSHException) as exc:
-                    rollback_ok = False
                     result.warnings.append(
-                        f"Rollback serial-bump failed for {remote_path}: {exc}; falling back to cp."
+                        f"Rollback serial-bump skipped for {remote_path}: {exc}; "
+                        "falling back to cp."
                     )
 
         cp_res = _safe_remote_run(
@@ -757,7 +757,13 @@ def deploy_workspace(
                 backup_candidates.append(srv_cfg.paths.dhcpd_sysconfig)
 
             for remote_path in backup_candidates:
-                if tr.file_exists(remote_path):
+                try:
+                    exists = tr.file_exists(remote_path)
+                except (OSError, paramiko.SSHException) as exc:
+                    raise DeployError(
+                        f"[{srv_name}] Failed to check {remote_path} before backup: {exc}"
+                    ) from exc
+                if exists:
                     dest = posixpath.join(backup_dir, remote_path.lstrip("/"))
                     dest_dir = posixpath.dirname(dest)
                     cp_res = tr.run(

@@ -6,6 +6,8 @@ import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
 
+import paramiko
+
 from victor.config import ServerConfig, VictorConfig
 from victor.pull import pull_snapshots
 from victor.transport import CommandResult, RemoteTransport
@@ -227,3 +229,37 @@ def test_pull_redacts_inline_secrets_and_skips_tsig_files(tmp_path: Path) -> Non
     assert "pRP5FapUNquotedKey==" not in saved_dhcp
     assert saved_dhcp.count("<REDACTED_BY_VICTOR>") == 5
     assert any("Redacted 5 inline secret" in w for w in snap.warnings)
+
+
+def test_pull_thaw_cleanup_continues_after_ssh_exception(tmp_path: Path) -> None:
+    class _SSHExThawTransport(FakeTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            if command == "rndc thaw lab.home.arpa":
+                self.commands.append(f"EXC: {command}")
+                raise paramiko.SSHException("SSH session not active")
+            return super().run(command, sudo=sudo)
+
+    captured: list[FakeTransport] = []
+
+    def factory(server: ServerConfig) -> RemoteTransport:
+        tr = _SSHExThawTransport(
+            files={"/etc/named.conf": b'options { directory "/var/lib/named"; };\n'},
+            dirs={"/etc/named.d": [], "/var/lib/named": []},
+            use_sudo=False,
+        )
+        captured.append(tr)
+        return tr
+
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {"ddns_zones": ["home.arpa", "lab.home.arpa"]},
+            "servers": {"primary": {"role": "primary", "host": "p1", "use_sudo": False}},
+        }
+    )
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    snap = manifest.servers["primary"]
+
+    assert "EXC: rndc thaw lab.home.arpa" in captured[0].commands
+    assert "rndc thaw home.arpa" in captured[0].commands
+    assert any("Failed to thaw zone 'lab.home.arpa'" in w for w in snap.warnings)
+    assert captured[0].closed is True

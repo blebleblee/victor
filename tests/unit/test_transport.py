@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 from pathlib import Path
 from typing import Any
 
@@ -118,4 +119,66 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
     assert events[:3] == ["stream.read", "stream.read", "recv_exit_status"]
     assert all(t == 42.0 for t in timeouts_seen)
     assert sftp_timeouts == [42.0]
+    tr.close()
+
+
+def test_file_exists_and_is_dir_only_treat_enoent_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FakeChannel:
+        def settimeout(self, timeout: float | None) -> None:
+            pass
+
+    class _FakeSftp:
+        def __init__(self) -> None:
+            self.exc: OSError = FileNotFoundError(errno.ENOENT, "missing")
+
+        def get_channel(self) -> _FakeChannel:
+            return _FakeChannel()
+
+        def stat(self, path: str) -> Any:
+            raise self.exc
+
+        def close(self) -> None:
+            pass
+
+    fake_sftp = _FakeSftp()
+
+    class _FakeSSHClient:
+        def load_system_host_keys(self) -> None:
+            pass
+
+        def load_host_keys(self, filename: str) -> None:
+            pass
+
+        def set_missing_host_key_policy(self, policy: paramiko.MissingHostKeyPolicy) -> None:
+            pass
+
+        def connect(self, **kwargs: Any) -> None:
+            pass
+
+        def open_sftp(self) -> _FakeSftp:
+            return fake_sftp
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", _FakeSSHClient)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    tr = ParamikoTransport(ServerConfig(role="primary", host="192.168.0.2", use_sudo=True))
+
+    # ENOENT returns False without propagating
+    fake_sftp.exc = FileNotFoundError(errno.ENOENT, "missing")
+    assert tr.file_exists("/etc/missing") is False
+    assert tr.is_dir("/etc/missing-dir") is False
+
+    # TimeoutError and non-ENOENT OSErrors must propagate (U1)
+    for err in (TimeoutError("sftp stat timed out"), OSError(errno.EIO, "i/o failure")):
+        fake_sftp.exc = err
+        with pytest.raises(OSError):
+            tr.file_exists("/etc/named.conf")
+        with pytest.raises(OSError):
+            tr.is_dir("/etc/named.d")
+
     tr.close()

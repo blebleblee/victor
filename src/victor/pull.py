@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+import paramiko
 from pydantic import BaseModel, Field
 
 from victor.config import ServerConfig, VictorConfig
@@ -203,7 +204,7 @@ def _pull_single_server(
                         thaw_res.stderr or thaw_res.stdout
                     ).strip() or f"exit {thaw_res.returncode}"
                     snapshot.warnings.append(f"CRITICAL: Failed to thaw zone '{zone}': {detail}")
-            except OSError as exc:
+            except (OSError, paramiko.SSHException) as exc:
                 snapshot.warnings.append(f"CRITICAL: Failed to thaw zone '{zone}': {exc}")
 
     return snapshot

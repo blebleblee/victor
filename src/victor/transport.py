@@ -59,6 +59,10 @@ def _is_permission_error(exc: OSError) -> bool:
     return isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM)
 
 
+def _is_not_found_error(exc: OSError) -> bool:
+    return isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT
+
+
 def _format_sudo_command(command: str) -> str:
     """Wrap compound shell commands in `sudo -n sh -c` so every part runs privileged."""
     if any(op in command for op in _SHELL_META):
@@ -170,9 +174,11 @@ class ParamikoTransport:
             self._sftp.stat(remote_path)
             return True
         except OSError as exc:
+            if _is_not_found_error(exc):
+                return False
             if _is_permission_error(exc) and self._server.use_sudo:
                 return self.run(f"test -e {shlex.quote(remote_path)}", sudo=True).returncode == 0
-            return False
+            raise
 
     def is_dir(self, remote_path: str) -> bool:
         """Return True if remote_path is a directory."""
@@ -180,9 +186,11 @@ class ParamikoTransport:
             attrs = self._sftp.stat(remote_path)
             return attrs.st_mode is not None and stat.S_ISDIR(attrs.st_mode)
         except OSError as exc:
+            if _is_not_found_error(exc):
+                return False
             if _is_permission_error(exc) and self._server.use_sudo:
                 return self.run(f"test -d {shlex.quote(remote_path)}", sudo=True).returncode == 0
-            return False
+            raise
 
     def read_bytes(self, remote_path: str) -> bytes:
         """Download and return raw bytes, falling back to sudo base64 on root-only files."""

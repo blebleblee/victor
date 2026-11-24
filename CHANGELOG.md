@@ -7,9 +7,9 @@ All notable changes to Victor are documented in this file.
 ### Security & Safety
 - **Privileged SSH/SFTP hardening (`src/victor/transport.py`, `src/victor/config.py`):**
   - Wrapped compound shell commands (`&&`, `||`, `;`, `|`, `>`, `<`, `*`, `$`) in `sudo -n sh -c '...'` so backup, swap, and key-staging commands run privileged end-to-end.
-  - Added `sudo -n` fallbacks (`test`, `base64`, `find`) for SFTP `file_exists`, `is_dir`, `read_bytes`, and `list_files_recursive` when reading root-only files such as `/etc/named.conf`.
+  - Added `sudo -n` fallbacks (`test`, `base64`, `find`) for SFTP `file_exists`, `is_dir`, `read_bytes`, and `list_files_recursive` when reading root-only files such as `/etc/named.conf`, and restricted `file_exists`/`is_dir` to treat only `ENOENT`/`FileNotFoundError` as missing (propagating timeouts and I/O errors so deploy aborts cleanly before backup).
   - Drained `stdout` and `stderr` concurrently in `ParamikoTransport.run` before `recv_exit_status()` and enforced `command_timeout` (default `60.0s` inactivity / quiet-time limit) on `exec_command` and the SFTP channel so stalled SSH/SFTP reads fail instead of hanging indefinitely (closing the channel on error to avoid double-waiting).
-  - Hardened `_rollback_server`, `deploy_workspace` cleanup, and `pull` thaw cleanup to catch `(OSError, paramiko.SSHException)` per remote call so a timeout on one zone or server never aborts rolling back secondary servers, thawing remaining zones, or closing transports.
+  - Hardened `_rollback_server`, `deploy_workspace` cleanup, and `pull` thaw cleanup to catch `(OSError, paramiko.SSHException)` per remote call so a timeout on one zone or server never aborts rolling back secondary servers, thawing remaining zones, or closing transports (keeping `rolled_back=True` if a skipped SOA serial bump still falls back cleanly to `cp -p`).
   - Restricted `servers.<name>` (and stale manifest pruning) to safe directory identifiers (`^[A-Za-z0-9_-]+$`), and added `command_timeout` and `strict_host_key_checking` to `victor init` example configs.
   - Defaulted `ParamikoTransport` to `RejectPolicy` against system and `~/.ssh/known_hosts` (`strict_host_key_checking: true`), and added `~/.ssh/config` `ProxyCommand` support.
 - **Secret scrubbing (`src/victor/pull.py`, `src/victor/cli.py`):**
