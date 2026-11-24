@@ -97,6 +97,8 @@ def test_init_creates_workspace_and_respects_existing_config(tmp_path: Path) -> 
     assert result.exit_code == 0
     assert (tmp_path / "victor.yaml").exists()
     assert (tmp_path / "victor.example.yaml").exists()
+    assert (tmp_path / ".gitignore").exists()
+    assert "*.key" in (tmp_path / ".gitignore").read_text(encoding="utf-8")
     assert (tmp_path / "snapshots" / ".gitkeep").exists()
 
     (tmp_path / "victor.yaml").write_text("custom: true\n", encoding="utf-8")

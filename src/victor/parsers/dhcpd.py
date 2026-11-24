@@ -77,6 +77,8 @@ class DhcpConfig(BaseModel):
     subnets: list[DhcpSubnet] = Field(default_factory=list)
     hosts: list[DhcpHostReservation] = Field(default_factory=list)
     zones: list[DhcpZoneUpdate] = Field(default_factory=list)
+    keys: list[str] = Field(default_factory=list)
+    key_includes: list[str] = Field(default_factory=list)
     included_files: list[str] = Field(default_factory=list)
     missing_includes: list[str] = Field(default_factory=list)
 
@@ -380,6 +382,9 @@ def parse_dhcpd_conf(
                     )
                     if inc_path not in visited:
                         visited.add(inc_path)
+                        inc_name = posixpath.basename(inc_path).lower()
+                        if inc_name.endswith(".key") or "tsig" in inc_name:
+                            config.key_includes.append(inc_path)
                         loaded = file_loader(inc_path) if file_loader is not None else None
                         if loaded is None:
                             config.missing_includes.append(inc_path)
@@ -442,6 +447,16 @@ def parse_dhcpd_conf(
                     j += 1
                 inner, i = _read_brace_block(tokens, j)
                 config.zones.append(_parse_zone_update_block(zone_name, inner))
+                continue
+
+            if kw == "key" and i + 1 < n:
+                key_name = tokens[i + 1].value
+                j = i + 2
+                while j < n and tokens[j].kind != "lbrace":
+                    j += 1
+                _, i = _read_brace_block(tokens, j)
+                if key_name not in config.keys:
+                    config.keys.append(key_name)
                 continue
 
             if kw in ("shared-network", "group", "class", "subclass"):

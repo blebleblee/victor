@@ -1274,6 +1274,37 @@ def audit_workspace(
                             detail=issue.message,
                         )
                     )
+
+            # Check for drift between victor.yaml network.* and inventory/network.yaml
+            drifts: list[str] = []
+            if inv.network.subnet_cidr != config.network.subnet_cidr:
+                drifts.append(
+                    f"subnet_cidr ({config.network.subnet_cidr} vs {inv.network.subnet_cidr})"
+                )
+            if inv.network.main_domain.rstrip(".") != config.network.main_domain.rstrip("."):
+                drifts.append(
+                    f"main_domain ({config.network.main_domain} vs {inv.network.main_domain})"
+                )
+            if inv.network.lab_domain.rstrip(".") != config.network.lab_domain.rstrip("."):
+                drifts.append(
+                    f"lab_domain ({config.network.lab_domain} vs {inv.network.lab_domain})"
+                )
+            if sorted(inv.network.ddns_zones) != sorted(config.network.ddns_zones):
+                drifts.append(
+                    f"ddns_zones ({config.network.ddns_zones} vs {inv.network.ddns_zones})"
+                )
+            if drifts:
+                report.findings.append(
+                    AuditFinding(
+                        check_id="inventory.network_drift",
+                        category="inventory",
+                        severity="warn",
+                        server="inventory",
+                        title="Drift between victor.yaml and inventory/network.yaml",
+                        detail="; ".join(drifts),
+                        remediation="Align victor.yaml network.* with inventory/network.yaml.",
+                    )
+                )
         except ValueError as exc:
             report.findings.append(
                 AuditFinding(

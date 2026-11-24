@@ -232,3 +232,23 @@ def test_discover_workspace_reads_snapshot_and_respects_dry_run(tmp_path: Path) 
     hosts = {h.hostname: h for h in load_inventory(tmp_path / "inventory").hosts}
     assert hosts["guest-laptop"].status == "pending"
     assert hosts["unknown-ddee35"].room == "office"
+
+
+def test_reconcile_does_not_confirm_different_mac_by_ip_alone() -> None:
+    inv = _sample_inventory()
+    # 192.168.0.10 belongs to `nas` (mac aa:bb:cc:dd:ee:10), but a different MAC is observed on it.
+    report = reconcile_discovery(
+        inv,
+        [
+            DiscoveredDevice(
+                ip=ipaddress.IPv4Address("192.168.0.10"),
+                mac="11:22:33:44:55:66",
+                sources=["neigh:primary"],
+            )
+        ],
+        snapshot_id="20261124T193000Z",
+    )
+    assert report.summary_counts["ip_conflict"] == 1
+    nas = next(h for h in inv.hosts if h.hostname == "nas")
+    assert nas.status == "offline"
+    assert nas.mac == "aa:bb:cc:dd:ee:10"

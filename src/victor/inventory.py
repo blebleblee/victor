@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, IPvAnyAddress, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from victor.config import VictorConfig
 from victor.parsers.dhcpd import normalize_mac
@@ -399,8 +401,20 @@ def load_inventory(inv_dir: Path) -> Inventory:
     return Inventory(network=network, rooms=rooms, hosts=hosts)
 
 
+def _atomic_write_text(dest: Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=dest.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def save_inventory(inventory: Inventory, inv_dir: Path) -> None:
-    """Validate and atomically write inventory YAML files with deterministic ordering."""
+    """Validate and write inventory YAML files atomically per file with deterministic order."""
     validated = Inventory.model_validate(inventory.model_dump())
     validated.sort_hosts()
     sorted_rooms = dict(
@@ -408,12 +422,6 @@ def save_inventory(inventory: Inventory, inv_dir: Path) -> None:
     )
 
     inv_dir.mkdir(parents=True, exist_ok=True)
-    (inv_dir / "network.yaml").write_text(_dump_yaml(validated.network), encoding="utf-8")
-    (inv_dir / "rooms.yaml").write_text(_dump_yaml(RoomsFile(rooms=sorted_rooms)), encoding="utf-8")
-    (inv_dir / "hosts.yaml").write_text(
-        _dump_yaml(HostsFile(hosts=validated.hosts)), encoding="utf-8"
-    )
-
-
-def _unused_import_guard(_: IPvAnyAddress | None = None) -> None:
-    return None
+    _atomic_write_text(inv_dir / "network.yaml", _dump_yaml(validated.network))
+    _atomic_write_text(inv_dir / "rooms.yaml", _dump_yaml(RoomsFile(rooms=sorted_rooms)))
+    _atomic_write_text(inv_dir / "hosts.yaml", _dump_yaml(HostsFile(hosts=validated.hosts)))

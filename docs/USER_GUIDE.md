@@ -10,14 +10,14 @@ This guide walks through setting up **Victor** for a dual-server SLES 15 homelab
 
 ### Workstation
 - Python 3.12+ (or [`uv`](https://docs.astral.sh/uv/))
-- `git` and `ssh` (`~/.ssh/config` aliases work automatically)
+- `git` and `ssh` (`~/.ssh/config` supports `HostName`, `Port`, `User`, `IdentityFile`, and `ProxyCommand`; `ProxyJump` and `Include` are not parsed by Paramiko). Host keys must exist in `~/.ssh/known_hosts` unless `strict_host_key_checking: false` is set in `victor.yaml`.
 - Optional: `docker` (for container validation during `victor build`) and `nmap` (for `victor discover --scan`)
 
 ### Target SLES 15 Servers (Primary & Secondary NUC)
-If Victor connects as a non-root SSH user with `use_sudo: true`, grant passwordless `sudo -n` for the exact service/config commands Victor uses:
+If Victor connects as a non-root SSH user with `use_sudo: true`, note that compound backup/swap commands run under `sudo -n sh -c '...'` and root-only config reads fall back to `sudo -n base64` / `test` / `find`. Either connect as a dedicated automation user with scoped `sudo` or root SSH:
 
 ```sudoers
-# /etc/sudoers.d/victor
+# /etc/sudoers.d/victor (example scoped commands; avoid unrestricted wildcards on /)
 victor ALL=(root) NOPASSWD: \
   /usr/sbin/rndc freeze *, \
   /usr/sbin/rndc thaw *, \
@@ -27,32 +27,34 @@ victor ALL=(root) NOPASSWD: \
   /usr/bin/systemctl is-active *, \
   /usr/bin/systemctl reload-or-restart named.service, \
   /usr/bin/systemctl restart dhcpd.service, \
-  /usr/bin/mkdir -p /var/backups/victor/*, \
-  /usr/bin/mkdir -p /etc/named*, \
-  /usr/bin/mkdir -p /var/lib/named/*, \
-  /usr/bin/cp *, \
-  /usr/bin/rm -f *, \
-  /usr/sbin/ss -tulnp
+  /usr/sbin/ss -tulnp, \
+  /bin/sh -c *
 ```
 
-> **Note:** SLES 15 often runs `dhcpd` chrooted under `/var/lib/dhcp/` and requires `DHCPD_INTERFACE` in `/etc/sysconfig/dhcpd`. Victor checks both standard and chrooted lease paths automatically.
+> **Security Note:** Granting `sh -c *` is effectively root-equivalent, so restrict the `victor` SSH account to a dedicated key (`from="..."`, `no-port-forwarding`, `no-X11-forwarding`) or run Victor over root SSH with an explicit forced-command / bastion.
+> **SLES 15 Note:** SLES 15 often runs `dhcpd` chrooted under `/var/lib/dhcp/` and requires `DHCPD_INTERFACE` in `/etc/sysconfig/dhcpd`. Victor checks both standard and chrooted lease paths automatically.
 
 ---
 
-## 2. Initialize Your GitOps Repository
+## 2. Install & Initialize Your GitOps Repository
+
+Install `victor` globally from source or a release wheel so `victor` works inside any workspace folder:
 
 ```bash
+uv tool install /path/to/victor   # or: uv tool install victor-*.whl
 mkdir homelab-dns && cd homelab-dns
 git init
-uv run victor init .
+victor init .
 ```
+
+(`victor init` also creates `.gitignore` and `victor.example.yaml`.)
 
 Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP.
 
-Verify dependencies and SSH connectivity:
+Verify dependencies and SSH connectivity (populate `~/.ssh/known_hosts` first with `ssh-keyscan` or an interactive `ssh` login):
 
 ```bash
-uv run victor doctor --config victor.yaml
+victor doctor --config victor.yaml
 ```
 
 ---
@@ -89,10 +91,11 @@ uv run victor import
 Define soft IP blocks per room within your `/23` subnet:
 
 ```bash
-uv run victor room add core 192.168.0.1 192.168.0.19 --description "Network & DNS/DHCP infra"
-uv run victor room add office 192.168.0.20 192.168.0.49 --description "Office workstations"
-uv run victor room add lab 192.168.1.10 192.168.1.79 --zone lab --description "Homelab cluster"
-uv run victor room list
+victor room add core 192.168.0.1 192.168.0.19 --description "Network & DNS/DHCP infra"
+victor room add office 192.168.0.20 192.168.0.49 --description "Office workstations"
+victor room add living-room 192.168.0.50 192.168.0.79 --description "Media & living room"
+victor room add lab 192.168.1.10 192.168.1.79 --zone lab --description "Homelab cluster"
+victor room list
 ```
 
 Add or update hosts using smart room IP allocation:

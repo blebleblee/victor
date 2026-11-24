@@ -185,3 +185,36 @@ def test_pull_always_thaws_even_when_file_read_fails(tmp_path: Path) -> None:
     assert "rndc freeze home.arpa" in captured[0].commands
     assert "rndc thaw home.arpa" in captured[0].commands
     assert any("Could not read /etc/named.conf" in w for w in manifest.servers["primary"].warnings)
+
+
+def test_pull_redacts_inline_secrets_and_skips_tsig_files(tmp_path: Path) -> None:
+    def factory(server: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files={
+                "/etc/named.conf": b'options { directory "/var/lib/named"; };\n',
+                "/etc/named.d/ddns-tsig.conf": b"secret_stuff",
+                "/etc/dhcpd.conf": (
+                    b'key "dhcp-key" {\n'
+                    b"    algorithm hmac-sha256;\n"
+                    b'    secret "SUPERSECRET123";\n'
+                    b"};\n"
+                ),
+            },
+            dirs={"/etc/named.d": ["/etc/named.d/ddns-tsig.conf"], "/var/lib/named": []},
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    snap = manifest.servers["primary"]
+
+    assert all("tsig" not in f.remote_path for f in snap.files)
+    dhcp_entry = next(f for f in snap.files if f.remote_path == "/etc/dhcpd.conf")
+    saved_dhcp = (
+        tmp_path / "snapshots" / manifest.snapshot_id / dhcp_entry.local_rel_path
+    ).read_text(encoding="utf-8")
+    assert "SUPERSECRET123" not in saved_dhcp
+    assert "<REDACTED_BY_VICTOR>" in saved_dhcp
+    assert any("Redacted 1 inline secret" in w for w in snap.warnings)

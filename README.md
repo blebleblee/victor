@@ -41,6 +41,7 @@ uv run pytest tests/unit -v
 
 - [User Guide](docs/USER_GUIDE.md)
 - [Troubleshooting Runbook](docs/RUNBOOK.md)
+- [Changelog](CHANGELOG.md)
 - [Product & Technical Specification](docs/SPEC.md)
 - [DevOps Playbook](docs/DEVOPS_PLAYBOOK.md)
 - [Architecture Decision Records](docs/adr/)

@@ -71,6 +71,14 @@ def _pick_source_server(config: VictorConfig) -> str:
     return next(iter(config.servers))
 
 
+def _fqdn_owner(fqdn: str, origin: str) -> str:
+    clean_fqdn = fqdn.strip().rstrip(".")
+    clean_origin = origin.strip().rstrip(".")
+    if clean_fqdn == clean_origin or clean_fqdn == "@":
+        return "@"
+    return f"{clean_fqdn}."
+
+
 def _build_zone_settings(
     *,
     domain: str,
@@ -206,9 +214,20 @@ def import_snapshot_to_inventory(
     else:
         ddns_style = "interim"
 
+    ddns_key_name = (
+        next((z.key for z in dhcp_cfg.zones if z.key), None)
+        or (dhcp_cfg.keys[0] if dhcp_cfg.keys else None)
+        or (named_cfg.keys[0] if named_cfg and named_cfg.keys else None)
+    )
+    ddns_key_include = (dhcp_cfg.key_includes[0] if dhcp_cfg.key_includes else None) or (
+        named_cfg.key_includes[0] if named_cfg and named_cfg.key_includes else None
+    )
+
     dhcp_settings = DhcpServiceSettings(
-        authoritative=dhcp_cfg.authoritative or True,
+        authoritative=dhcp_cfg.authoritative,
         ddns_update_style=ddns_style,
+        ddns_key_name=ddns_key_name,
+        ddns_key_include=ddns_key_include,
         dynamic_pools=dynamic_pools,
     )
     if dhcp_cfg.failover_peers:
@@ -341,7 +360,10 @@ def import_snapshot_to_inventory(
                 except ipaddress.AddressValueError:
                     zone_settings[z_key].extra_records.append(
                         ZoneExtraRecord(
-                            owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata
+                            owner=_fqdn_owner(rec.fqdn, domain),
+                            ttl=rec.ttl,
+                            rtype=rec.rtype,
+                            rdata=rec.rdata,
                         )
                     )
                     result.extra_records += 1
@@ -351,12 +373,16 @@ def import_snapshot_to_inventory(
                 is_simple = (
                     rec.owner != "@"
                     and "." not in rec.owner.rstrip(".")
+                    and rec.fqdn == f"{rec.owner.rstrip('.')}.{domain}"
                     and simple_label is not None
                 )
                 if addr not in subnet or not is_simple or simple_label is None:
                     zone_settings[z_key].extra_records.append(
                         ZoneExtraRecord(
-                            owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata
+                            owner=_fqdn_owner(rec.fqdn, domain),
+                            ttl=rec.ttl,
+                            rtype=rec.rtype,
+                            rdata=rec.rdata,
                         )
                     )
                     result.extra_records += 1
@@ -375,7 +401,10 @@ def import_snapshot_to_inventory(
                 if (simple_label, z_key) in hosts_by_key:
                     zone_settings[z_key].extra_records.append(
                         ZoneExtraRecord(
-                            owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata
+                            owner=_fqdn_owner(rec.fqdn, domain),
+                            ttl=rec.ttl,
+                            rtype=rec.rtype,
+                            rdata=rec.rdata,
                         )
                     )
                     result.extra_records += 1
@@ -400,6 +429,7 @@ def import_snapshot_to_inventory(
                 if (
                     alias_label is not None
                     and "." not in rec.owner.rstrip(".")
+                    and rec.fqdn == f"{rec.owner.rstrip('.')}.{domain}"
                     and target_host is not None
                     and alias_label != target_host.hostname
                     and alias_label not in target_host.aliases
@@ -408,15 +438,61 @@ def import_snapshot_to_inventory(
                 else:
                     zone_settings[z_key].extra_records.append(
                         ZoneExtraRecord(
-                            owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata
+                            owner=_fqdn_owner(rec.fqdn, domain),
+                            ttl=rec.ttl,
+                            rtype=rec.rtype,
+                            rdata=rec.rdata,
                         )
                     )
                     result.extra_records += 1
             else:
                 zone_settings[z_key].extra_records.append(
-                    ZoneExtraRecord(owner=rec.owner, ttl=rec.ttl, rtype=rec.rtype, rdata=rec.rdata)
+                    ZoneExtraRecord(
+                        owner=_fqdn_owner(rec.fqdn, domain),
+                        ttl=rec.ttl,
+                        rtype=rec.rtype,
+                        rdata=rec.rdata,
+                    )
                 )
                 result.extra_records += 1
+
+    # 3. Preserve non-host records from any reverse PTR zones in the snapshot.
+    if named_cfg is not None:
+        host_ip_strs = {str(ip) for ip in hosts_by_ip}
+        for z_name, z_cfg in named_cfg.zones.items():
+            if not z_name.endswith(".in-addr.arpa") or not z_cfg.file:
+                continue
+            rev_path = resolve_bind_zone_path(z_cfg.file, named_cfg.directory)
+            rev_text = loader(rev_path)
+            if rev_text is None:
+                continue
+            rev_zf = parse_zone_file(rev_text, origin=z_name)
+            rev_dhcid = {r.fqdn for r in rev_zf.records if r.rtype == "DHCID"}
+            rev_settings = _build_zone_settings(
+                domain=z_name,
+                zone_file=rev_zf,
+                ddns_enabled=bool(config.network.ddns_zones),
+            )
+            for rec in rev_zf.records:
+                if rec.rtype in ("SOA", "NS"):
+                    continue
+                if rec.fqdn in rev_dhcid:
+                    continue
+                if rec.rtype == "PTR":
+                    # Check if PTR FQDN corresponds to an already-imported IPv4 host.
+                    parts = rec.fqdn.removesuffix(".in-addr.arpa").split(".")
+                    if len(parts) == 4 and ".".join(reversed(parts)) in host_ip_strs:
+                        continue
+                rev_settings.extra_records.append(
+                    ZoneExtraRecord(
+                        owner=_fqdn_owner(rec.fqdn, z_name),
+                        ttl=rec.ttl,
+                        rtype=rec.rtype,
+                        rdata=rec.rdata,
+                    )
+                )
+                result.extra_records += 1
+            zone_settings[z_name] = rev_settings
 
     network_inv = NetworkInventory(
         subnet_cidr=config.network.subnet_cidr,

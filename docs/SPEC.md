@@ -21,7 +21,7 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 - **SSH Pull & Snapshot:** Pull live BIND9 (`named.conf*`, zone files) and ISC DHCP (`dhcpd.conf`, `dhcpd.leases`) configs + neighbor/ARP tables from primary and secondary servers, storing versioned snapshots locally in Git.
 - **Service & Config Auditor:** Validate service wiring and best practices before applying customizations:
   - BIND9 syntax (`named-checkconf`, `named-checkzone`)
-  - Primary/secondary zone transfer (`AXFR`/TSIG) & AdGuard upstream forwarder reachability
+  - Primary/secondary zone transfer (`AXFR` IP ACLs; optional TSIG key for DDNS) & AdGuard upstream forwarder reachability
   - ISC DHCP syntax (`dhcpd -t`), failover peer parity, and matching static reservation consistency between primary and secondary
 - **YAML Source of Truth & Bootstrap Import:** Parse pulled configs into a clean, schema-validated YAML inventory (zones, rooms/IP blocks, hosts, reservations, dynamic pools, service settings).
 - **Room & `/23` IP Allocator:** Soft per-room IP blocks within the shared `/23` subnet, overlap detection, overflow warnings, and smart next-free-IP assignment.
@@ -52,14 +52,14 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 
 | Command | Purpose |
 | :--- | :--- |
-| `victor doctor` | Check local dependencies (`ssh`, `git`, `uv`/`python`, `docker`) and SSH connectivity |
-| `victor init` | Initialize a Victor workspace (`victor.yaml`, `inventory/`, `snapshots/`, `generated/`) |
+| `victor doctor` | Check local dependencies (`git`, `ssh`, `docker`, `nmap`) and optional SSH connectivity (`--config`) |
+| `victor init` | Initialize a Victor workspace (`victor.yaml`, `.gitignore`, `inventory/`, `snapshots/`, `generated/`) |
 | `victor pull` | Pull configs, leases, and ARP state from primary & secondary over SSH (with `rndc freeze/thaw` snapshot safety) |
 | `victor audit` | Audit pulled/generated service configs (BIND, AdGuard forwarder, DHCP failover) and inventory constraints |
 | `victor import` | Bootstrap/update `inventory/*.yaml` from the latest pulled configs |
 | `victor discover` | Reconcile `dhcpd.leases` + ARP + optional active scan against inventory (`pending` / `active` / `offline`) |
 | `victor host ...` | List, add, assign room/IP, promote from `pending`, or retire hosts |
-| `victor room ...` | List rooms, inspect `/23` utilization, resize/rebalance soft IP blocks |
+| `victor room ...` | List rooms, inspect `/23` utilization, add, resize, remove, or preview next free IP |
 | `victor build` | Render primary & secondary BIND9 and ISC DHCP configs and run local/Docker validators |
 | `victor deploy` | Preview diff (`--dry-run`), backup, upload, validate remotely, reload services, smoke-test, or auto-rollback |
 

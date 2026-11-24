@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import posixpath
+import re
 import shlex
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -18,7 +19,8 @@ TransportFactory = Callable[[ServerConfig], RemoteTransport]
 
 # Skip binary BIND journals, sockets, and private key material so secrets never enter Git snapshots.
 SKIP_SUFFIXES = (".jnl", ".key", ".pem", ".pid", ".sock")
-SKIP_FILENAMES = {"rndc.key"}
+SKIP_FILENAMES = {"rndc.key", "dhcpd.key", "ddns.key"}
+_INLINE_SECRET_RE = re.compile(r'(\bsecret\s+)"([^"\r\n]+)"(\s*;)', re.IGNORECASE)
 
 
 class PulledFile(BaseModel):
@@ -51,9 +53,22 @@ class PullManifest(BaseModel):
 
 def _should_skip_remote_file(remote_path: str) -> bool:
     name = posixpath.basename(remote_path)
-    if name in SKIP_FILENAMES:
+    if name in SKIP_FILENAMES or "tsig" in name.lower():
         return True
     return remote_path.endswith(SKIP_SUFFIXES)
+
+
+def _redact_inline_secrets(remote_path: str, data: bytes) -> tuple[bytes, int]:
+    """Scrub inline `secret "...";` values from pulled text configs before Git storage."""
+    if not (
+        remote_path.endswith(".conf") or "/named.d/" in remote_path or "/dhcpd.d/" in remote_path
+    ):
+        return data, 0
+    text = data.decode("utf-8", errors="replace")
+    redacted, count = _INLINE_SECRET_RE.subn(r'\1"<REDACTED_BY_VICTOR>"\3', text)
+    if count == 0:
+        return data, 0
+    return redacted.encode("utf-8"), count
 
 
 def _write_snapshot_bytes(
@@ -156,6 +171,11 @@ def _pull_single_server(
             except OSError as exc:
                 snapshot.warnings.append(f"Could not read {remote_path}: {exc}")
                 continue
+            data, secret_count = _redact_inline_secrets(remote_path, data)
+            if secret_count > 0:
+                snapshot.warnings.append(
+                    f"Redacted {secret_count} inline secret(s) in {remote_path}."
+                )
             pulled = _write_snapshot_bytes(
                 snapshot_root=snapshot_root,
                 server_name=server_name,

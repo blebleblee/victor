@@ -240,3 +240,57 @@ def test_build_require_validation_fails_when_no_validators_available(
             base_dir=tmp_path,
             require_validation=True,
         )
+
+
+def test_failed_build_leaves_generated_dir_clean_and_preserves_midfile_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_inventory(tmp_path)
+    snap_id = "20261124T192000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True, exist_ok=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named" / "master").mkdir(parents=True)
+    (files / "etc" / "named.conf").write_text(
+        'options { directory "/var/lib/named"; };\n'
+        'zone "home.arpa" { type master; file "master/home.arpa.zone"; };\n',
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "home.arpa.zone").write_text(
+        """$ORIGIN home.arpa.
+$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+$ORIGIN sub.home.arpa.
+iot IN A 192.168.1.180
+    IN DHCID ( AABB1122 )
+""",
+        encoding="utf-8",
+    )
+
+    # First verify failed local validator does NOT leave partial generated/ files behind.
+    monkeypatch.setattr(
+        "victor.build.shutil.which",
+        lambda name: "/usr/bin/named-checkconf" if name == "named-checkconf" else None,
+    )
+    with pytest.raises(BuildError, match="validation failed"):
+        build_configs(
+            _config(),
+            base_dir=tmp_path,
+            runner=lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "syntax error"),
+        )
+    assert not (tmp_path / "generated" / "build-manifest.json").exists()
+
+    # Now succeed and verify mid-file $ORIGIN record kept full FQDN owner `iot.sub.home.arpa.`
+    manifest = build_configs(
+        _config(),
+        base_dir=tmp_path,
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+    )
+    assert "0.168.192.in-addr.arpa" in manifest.ddns_zones
+    zone_txt = (
+        tmp_path / "generated" / "primary" / "var" / "lib" / "named" / "master" / "home.arpa.zone"
+    ).read_text(encoding="utf-8")
+    assert "iot.sub.home.arpa." in zone_txt

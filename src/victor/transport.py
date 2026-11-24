@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import errno
 import os
 import posixpath
+import shlex
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +15,8 @@ from typing import Protocol
 import paramiko
 
 from victor.config import ServerConfig
+
+_SHELL_META = ("&&", "||", ";", "|", ">", "<", "*", "$")
 
 
 @dataclass(frozen=True)
@@ -49,12 +54,26 @@ class RemoteTransport(Protocol):
         """Close underlying connections."""
 
 
-def _resolve_ssh_options(server: ServerConfig) -> tuple[str, int, str | None, str | None]:
-    """Resolve host, port, user, and key path using ~/.ssh/config when available."""
+def _is_permission_error(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM)
+
+
+def _format_sudo_command(command: str) -> str:
+    """Wrap compound shell commands in `sudo -n sh -c` so every part runs privileged."""
+    if any(op in command for op in _SHELL_META):
+        return f"sudo -n sh -c {shlex.quote(command)}"
+    return f"sudo -n {command}"
+
+
+def _resolve_ssh_options(
+    server: ServerConfig,
+) -> tuple[str, int, str | None, str | None, str | None]:
+    """Resolve host, port, user, key path, and ProxyCommand using ~/.ssh/config."""
     hostname = server.host
     port = server.port
     username = server.user
     key_filename = str(server.key_path.expanduser()) if server.key_path else None
+    proxy_command: str | None = None
 
     ssh_config_path = Path.home() / ".ssh" / "config"
     if ssh_config_path.exists():
@@ -71,27 +90,36 @@ def _resolve_ssh_options(server: ServerConfig) -> tuple[str, int, str | None, st
             identities = lookup["identityfile"]
             if isinstance(identities, list) and identities:
                 key_filename = os.path.expanduser(str(identities[0]))
+        if lookup.get("proxycommand"):
+            proxy_command = str(lookup["proxycommand"])
 
-    return hostname, port, username, key_filename
+    return hostname, port, username, key_filename, proxy_command
 
 
 class ParamikoTransport:
-    """SSH/SFTP client backed by Paramiko."""
+    """SSH/SFTP client backed by Paramiko with strict known_hosts checking by default."""
 
     def __init__(self, server: ServerConfig, *, timeout: float = 15.0) -> None:
         self._server = server
         self._client = paramiko.SSHClient()
         self._client.load_system_host_keys()
-        # Reject unknown host keys by default? Load known_hosts and auto-add only if missing
-        # so first-time homelab connections work cleanly while preserving known_hosts checks.
-        self._client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        user_known_hosts = Path.home() / ".ssh" / "known_hosts"
+        if user_known_hosts.is_file():
+            self._client.load_host_keys(str(user_known_hosts))
 
-        hostname, port, username, key_filename = _resolve_ssh_options(server)
+        if server.strict_host_key_checking:
+            self._client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        else:
+            self._client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+        hostname, port, username, key_filename, proxy_cmd = _resolve_ssh_options(server)
+        sock = paramiko.ProxyCommand(proxy_cmd) if proxy_cmd else None
         self._client.connect(
             hostname=hostname,
             port=port,
             username=username,
             key_filename=key_filename,
+            sock=sock,
             timeout=timeout,
             allow_agent=True,
             look_for_keys=True,
@@ -99,8 +127,8 @@ class ParamikoTransport:
         self._sftp = self._client.open_sftp()
 
     def run(self, command: str, *, sudo: bool = False) -> CommandResult:
-        """Execute a command over SSH, optionally wrapping with sudo -n."""
-        full_cmd = f"sudo -n {command}" if (sudo and self._server.use_sudo) else command
+        """Execute a command over SSH, wrapping with sudo -n when enabled."""
+        full_cmd = _format_sudo_command(command) if (sudo and self._server.use_sudo) else command
         _, stdout_stream, stderr_stream = self._client.exec_command(full_cmd)
         returncode = stdout_stream.channel.recv_exit_status()
         stdout = stdout_stream.read().decode("utf-8", errors="replace")
@@ -108,11 +136,13 @@ class ParamikoTransport:
         return CommandResult(command=full_cmd, returncode=returncode, stdout=stdout, stderr=stderr)
 
     def file_exists(self, remote_path: str) -> bool:
-        """Return True if the remote path can be stat'd."""
+        """Return True if the remote path exists (falling back to sudo test when needed)."""
         try:
             self._sftp.stat(remote_path)
             return True
-        except OSError:
+        except OSError as exc:
+            if _is_permission_error(exc) and self._server.use_sudo:
+                return self.run(f"test -e {shlex.quote(remote_path)}", sudo=True).returncode == 0
             return False
 
     def is_dir(self, remote_path: str) -> bool:
@@ -120,13 +150,23 @@ class ParamikoTransport:
         try:
             attrs = self._sftp.stat(remote_path)
             return attrs.st_mode is not None and stat.S_ISDIR(attrs.st_mode)
-        except OSError:
+        except OSError as exc:
+            if _is_permission_error(exc) and self._server.use_sudo:
+                return self.run(f"test -d {shlex.quote(remote_path)}", sudo=True).returncode == 0
             return False
 
     def read_bytes(self, remote_path: str) -> bytes:
-        """Download and return raw bytes of a remote regular file."""
-        with self._sftp.open(remote_path, "rb") as remote_file:
-            return bytes(remote_file.read())
+        """Download and return raw bytes, falling back to sudo base64 on root-only files."""
+        try:
+            with self._sftp.open(remote_path, "rb") as remote_file:
+                return bytes(remote_file.read())
+        except OSError as exc:
+            if _is_permission_error(exc) and self._server.use_sudo:
+                res = self.run(f"base64 {shlex.quote(remote_path)}", sudo=True)
+                if res.returncode != 0:
+                    raise OSError(res.stderr.strip() or f"Failed to read {remote_path}") from exc
+                return base64.b64decode("".join(res.stdout.split()))
+            raise
 
     def _mkdir_p(self, remote_dir: str) -> None:
         parts = [p for p in remote_dir.split("/") if p]
@@ -145,19 +185,26 @@ class ParamikoTransport:
             remote_file.write(data)
 
     def list_files_recursive(self, remote_dir: str) -> list[str]:
-        """Recursively list regular files under remote_dir (ignoring sockets/special files)."""
+        """Recursively list regular files under remote_dir (with sudo fallback)."""
         if not self.is_dir(remote_dir):
             return []
 
-        collected: list[str] = []
-        for entry in self._sftp.listdir_attr(remote_dir):
-            child = posixpath.join(remote_dir, entry.filename)
-            mode = entry.st_mode or 0
-            if stat.S_ISDIR(mode):
-                collected.extend(self.list_files_recursive(child))
-            elif stat.S_ISREG(mode):
-                collected.append(child)
-        return sorted(collected)
+        try:
+            collected: list[str] = []
+            for entry in self._sftp.listdir_attr(remote_dir):
+                child = posixpath.join(remote_dir, entry.filename)
+                mode = entry.st_mode or 0
+                if stat.S_ISDIR(mode):
+                    collected.extend(self.list_files_recursive(child))
+                elif stat.S_ISREG(mode):
+                    collected.append(child)
+            return sorted(collected)
+        except OSError as exc:
+            if _is_permission_error(exc) and self._server.use_sudo:
+                res = self.run(f"find {shlex.quote(remote_dir)} -type f", sudo=True)
+                if res.returncode == 0:
+                    return sorted(line.strip() for line in res.stdout.splitlines() if line.strip())
+            return []
 
     def close(self) -> None:
         """Close SFTP and SSH sessions."""

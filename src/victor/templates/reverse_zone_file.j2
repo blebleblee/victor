@@ -20,6 +20,13 @@ $TTL {{ ttl }}
 {% endfor %}
 
 {% endif %}
+{% if extra_records %}
+; Preserved extra reverse records
+{% for rec in extra_records %}
+{{ "%-8s" | format(rec.owner) }} {{ (rec.ttl ~ " ") if rec.ttl else "" }}IN {{ "%-5s" | format(rec.rtype) }} {{ rec.rdata }}
+{% endfor %}
+
+{% endif %}
 {% if preserved_ddns %}
 ; Preserved active DDNS PTR/DHCID records (ADR 0002)
 {% for rec in preserved_ddns %}

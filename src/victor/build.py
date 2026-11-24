@@ -70,7 +70,9 @@ class BuildManifest(BaseModel):
     """Manifest written alongside generated configs (`generated/build-manifest.json`)."""
 
     built_at: str
+    validation_passed: bool = True
     snapshot_used: str | None = None
+    ddns_zones: list[str] = Field(default_factory=list)
     serials: dict[str, int] = Field(default_factory=dict)
     preserved_ddns_counts: dict[str, int] = Field(default_factory=dict)
     files: list[GeneratedFileInfo] = Field(default_factory=list)
@@ -170,16 +172,18 @@ def extract_preserved_ddns_records(
     if not dhcid_fqdns:
         return []
 
+    clean_origin = origin.strip().rstrip(".")
     preserved: list[BindZoneRecord] = []
     for rec in parsed.records:
         if rec.fqdn not in dhcid_fqdns:
             continue
         if rec.rtype not in ("A", "AAAA", "PTR", "TXT", "DHCID"):
             continue
-        short_owner = rec.owner.rstrip(".").split(".")[0].lower()
+        short_owner = rec.fqdn.rstrip(".").split(".")[0].lower()
         if short_owner in managed_hostnames:
             continue
-        preserved.append(rec)
+        norm_owner = "@" if rec.fqdn == clean_origin else f"{rec.fqdn.rstrip('.')}."
+        preserved.append(rec.model_copy(update={"owner": norm_owner}))
     return preserved
 
 
@@ -447,6 +451,36 @@ def _stage_with_dummy_ddns_key(
             )
 
 
+def _rewrite_paths_for_local_check(
+    *,
+    srv_stage: Path,
+    server_cfg: ServerConfig,
+    inventory: Inventory,
+) -> tuple[Path, Path]:
+    """Rewrite absolute paths inside staged configs so local validators run without chroot."""
+    named_path = srv_stage / server_cfg.paths.named_conf.lstrip("/")
+    if named_path.is_file():
+        text = named_path.read_text(encoding="utf-8")
+        data_dir = server_cfg.paths.named_data_dir
+        zones_inc = posixpath.join(server_cfg.paths.named_include_dir, "victor-zones.conf")
+        text = text.replace(f'"{data_dir}"', f'"{srv_stage / data_dir.lstrip("/")}"')
+        text = text.replace(f'"{zones_inc}"', f'"{srv_stage / zones_inc.lstrip("/")}"')
+        key_inc = inventory.network.dhcp.ddns_key_include
+        if key_inc:
+            text = text.replace(f'"{key_inc}"', f'"{srv_stage / key_inc.lstrip("/")}"')
+        named_path.write_text(text, encoding="utf-8")
+
+    dhcpd_path = srv_stage / server_cfg.paths.dhcpd_conf.lstrip("/")
+    if dhcpd_path.is_file():
+        d_text = dhcpd_path.read_text(encoding="utf-8")
+        key_inc = inventory.network.dhcp.ddns_key_include
+        if key_inc:
+            d_text = d_text.replace(f'"{key_inc}"', f'"{srv_stage / key_inc.lstrip("/")}"')
+        dhcpd_path.write_text(d_text, encoding="utf-8")
+
+    return named_path, dhcpd_path
+
+
 def _run_native_or_docker_validators(
     *,
     config: VictorConfig,
@@ -495,7 +529,15 @@ def _run_native_or_docker_validators(
 
             # 1. named-checkconf & named-checkzone
             if local_named:
-                cmd = [local_named, "-t", str(srv_stage), server_cfg.paths.named_conf]
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    cmd = [local_named, "-t", str(srv_stage), server_cfg.paths.named_conf]
+                else:
+                    local_named_conf, _ = _rewrite_paths_for_local_check(
+                        srv_stage=srv_stage,
+                        server_cfg=server_cfg,
+                        inventory=inventory,
+                    )
+                    cmd = [local_named, str(local_named_conf)]
                 proc = runner(cmd)
                 results.append(
                     ValidationCheckResult(
@@ -574,7 +616,12 @@ def _run_native_or_docker_validators(
             # 2. dhcpd -t
             dhcpd_stage_path = srv_stage / server_cfg.paths.dhcpd_conf.lstrip("/")
             if local_dhcpd:
-                proc = runner([local_dhcpd, "-t", "-cf", str(dhcpd_stage_path)])
+                _, local_dhcpd_conf = _rewrite_paths_for_local_check(
+                    srv_stage=srv_stage,
+                    server_cfg=server_cfg,
+                    inventory=inventory,
+                )
+                proc = runner([local_dhcpd, "-t", "-cf", str(local_dhcpd_conf)])
                 results.append(
                     ValidationCheckResult(
                         name="dhcpd -t",
@@ -642,16 +689,18 @@ def build_configs(
 
     warnings = [i.message for i in issues if i.severity == "warn"]
 
-    primaries = [(n, c) for n, c in config.servers.items() if c.role == "primary"]
-    secondaries = [(n, c) for n, c in config.servers.items() if c.role == "secondary"]
+    server_items = list(config.servers.items())
+    server_indices = {name: idx for idx, (name, _) in enumerate(server_items)}
+    primaries = [(n, c) for n, c in server_items if c.role == "primary"]
+    secondaries = [(n, c) for n, c in server_items if c.role == "secondary"]
     if not primaries:
         raise BuildError("At least one server with role='primary' is required for build.")
 
     pri_name, pri_cfg = primaries[0]
-    primary_ip = _resolve_server_ip(pri_name, pri_cfg, inventory, 0)
+    primary_ip = _resolve_server_ip(pri_name, pri_cfg, inventory, server_indices[pri_name])
     secondary_ips: list[ipaddress.IPv4Address] = [
-        _resolve_server_ip(sec_name, sec_cfg, inventory, idx + 1)
-        for idx, (sec_name, sec_cfg) in enumerate(secondaries)
+        _resolve_server_ip(sec_name, sec_cfg, inventory, server_indices[sec_name])
+        for sec_name, sec_cfg in secondaries
     ]
 
     resolved_snap_id, snapshot_zones = (
@@ -664,24 +713,43 @@ def build_configs(
     lab_domain = inventory.network.lab_domain.rstrip(".")
     rev_specs = reverse_subnets_for_cidr(inventory.network.subnet_cidr)
 
+    main_zone_settings = inventory.network.zones.get("main")
+    lab_zone_settings = inventory.network.zones.get("lab")
+    main_ddns = (
+        main_zone_settings.ddns_enabled
+        if main_zone_settings is not None
+        else (main_domain in inventory.network.ddns_zones)
+    )
+    lab_ddns = (
+        lab_zone_settings.ddns_enabled
+        if lab_zone_settings is not None
+        else (lab_domain in inventory.network.ddns_zones)
+    )
+
     all_zones: list[_ZoneDecl] = [
         _ZoneDecl(
             name=main_domain,
             filename=f"{main_domain}.zone",
-            ddns_enabled=main_domain in inventory.network.ddns_zones,
+            ddns_enabled=main_ddns,
         ),
         _ZoneDecl(
             name=lab_domain,
             filename=f"{lab_domain}.zone",
-            ddns_enabled=lab_domain in inventory.network.ddns_zones,
+            ddns_enabled=lab_ddns,
         ),
     ]
     for rev_origin, _ in rev_specs:
+        rev_settings = inventory.network.zones.get(rev_origin)
+        rev_ddns = (
+            rev_settings.ddns_enabled
+            if rev_settings is not None
+            else (main_ddns or lab_ddns or bool(inventory.network.ddns_zones))
+        )
         all_zones.append(
             _ZoneDecl(
                 name=rev_origin,
                 filename=f"{rev_origin}.zone",
-                ddns_enabled=bool(inventory.network.ddns_zones),
+                ddns_enabled=rev_ddns,
             )
         )
 
@@ -691,11 +759,16 @@ def build_configs(
         parsed_snap = parse_zone_file(z_txt, origin=".")
         if parsed_snap.soa is not None:
             existing_serials.append(parsed_snap.soa.serial)
+    highest_existing = max((s for s in existing_serials if s >= 0), default=0)
     serial = next_soa_serial(
         existing_serials=existing_serials,
         explicit_serial=explicit_serial,
         now=now,
     )
+    if explicit_serial is not None and explicit_serial <= highest_existing:
+        warnings.append(
+            f"Explicit SOA serial {explicit_serial} is not higher than existing {highest_existing}."
+        )
 
     env = _jinja_env()
     named_tpl = env.get_template("named.conf.j2")
@@ -706,275 +779,302 @@ def build_configs(
 
     manifest = BuildManifest(
         built_at=(now or datetime.now(UTC)).replace(microsecond=0).isoformat(),
+        validation_passed=True,
         snapshot_used=resolved_snap_id,
+        ddns_zones=[z.name for z in all_zones if z.ddns_enabled],
         warnings=warnings,
     )
 
-    # Prepare active static/reserved hosts per forward zone.
-    active_dns_hosts = [
-        h
-        for h in inventory.hosts
-        if h.status != "retired" and h.mode in ("static", "reserved") and h.ip is not None
-    ]
-    active_dns_hosts.sort(key=lambda h: (int(h.ip) if h.ip else 0, h.hostname))
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_build_dir = Path(tempfile.mkdtemp(prefix=".victor-build-", dir=target_dir.parent))
 
-    main_zone_settings = inventory.network.zones.get("main")
-    lab_zone_settings = inventory.network.zones.get("lab")
-    default_ns = [f"ns1.{main_domain}."]
-    if secondary_ips:
-        default_ns.append(f"ns2.{main_domain}.")
+    try:
+        # Prepare active static/reserved hosts per forward zone.
+        active_dns_hosts = [
+            h
+            for h in inventory.hosts
+            if h.status != "retired" and h.mode in ("static", "reserved") and h.ip is not None
+        ]
+        active_dns_hosts.sort(key=lambda h: (int(h.ip) if h.ip else 0, h.hostname))
 
-    main_nameservers = (
-        main_zone_settings.nameservers
-        if main_zone_settings and main_zone_settings.nameservers
-        else default_ns
-    )
-    lab_nameservers = (
-        lab_zone_settings.nameservers
-        if lab_zone_settings and lab_zone_settings.nameservers
-        else main_nameservers
-    )
-    primary_ns = (
-        main_zone_settings.primary_ns
-        if main_zone_settings and main_zone_settings.primary_ns
-        else main_nameservers[0]
-    )
-    admin_email = (
-        main_zone_settings.admin_email
-        if main_zone_settings and main_zone_settings.admin_email
-        else f"hostmaster.{main_domain}."
-    )
+        default_ns = [f"ns1.{main_domain}."]
+        if secondary_ips:
+            default_ns.append(f"ns2.{main_domain}.")
 
-    # Render primary master zone files.
-    forward_specs = [
-        ("main", main_domain, main_zone_settings, main_nameservers),
-        ("lab", lab_domain, lab_zone_settings, lab_nameservers),
-    ]
-    for z_key, domain, z_settings, z_ns in forward_specs:
-        z_hosts = [h for h in active_dns_hosts if h.zone == z_key]
-        extra = z_settings.extra_records if z_settings else []
-        managed_names = {h.hostname.lower() for h in z_hosts}
-        for h in z_hosts:
-            managed_names.update(a.lower() for a in h.aliases)
-
-        preserved: list[BindZoneRecord] = []
-        if domain in snapshot_zones:
-            preserved = extract_preserved_ddns_records(
-                snapshot_zones[domain],
-                origin=domain,
-                managed_hostnames=managed_names,
-            )
-
-        ns_glue = _compute_ns_a_records(
-            origin=domain,
-            nameservers=z_ns,
-            hosts=z_hosts,
-            extra_records=extra,
-            primary_ip=primary_ip,
-            secondary_ips=secondary_ips,
+        main_nameservers = (
+            main_zone_settings.nameservers
+            if main_zone_settings and main_zone_settings.nameservers
+            else default_ns
         )
-        zone_body = zone_file_tpl.render(
-            origin=domain,
-            ttl=z_settings.ttl if z_settings else "1D",
-            primary_ns=z_settings.primary_ns
-            if z_settings and z_settings.primary_ns
-            else primary_ns,
-            admin_email=(
-                z_settings.admin_email if z_settings and z_settings.admin_email else admin_email
-            ),
-            serial=serial,
-            nameservers=z_ns,
-            ns_a_records=ns_glue,
-            hosts=z_hosts,
-            extra_records=extra,
-            preserved_ddns=preserved,
+        lab_nameservers = (
+            lab_zone_settings.nameservers
+            if lab_zone_settings and lab_zone_settings.nameservers
+            else main_nameservers
         )
-        remote_zone_path = posixpath.join(pri_cfg.paths.named_data_dir, "master", f"{domain}.zone")
-        manifest.files.append(
-            _write_generated_file(
-                output_dir=target_dir,
-                server_name=pri_name,
-                remote_path=remote_zone_path,
-                content=zone_body,
-            )
+        primary_ns = (
+            main_zone_settings.primary_ns
+            if main_zone_settings and main_zone_settings.primary_ns
+            else main_nameservers[0]
         )
-        manifest.serials[domain] = serial
-        manifest.preserved_ddns_counts[domain] = len(preserved)
-
-    # Render reverse /24 PTR zone files on primary.
-    for rev_origin, rev_net in rev_specs:
-        ptr_records: list[tuple[str, str]] = []
-        managed_octets: set[str] = set()
-        for h in active_dns_hosts:
-            if h.ip is not None and h.ip in rev_net:
-                octet = str(int(h.ip.packed[3]))
-                domain = lab_domain if h.zone == "lab" else main_domain
-                ptr_records.append((octet, f"{h.hostname}.{domain}"))
-                managed_octets.add(octet)
-
-        preserved_rev: list[BindZoneRecord] = []
-        if rev_origin in snapshot_zones:
-            preserved_rev = extract_preserved_ddns_records(
-                snapshot_zones[rev_origin],
-                origin=rev_origin,
-                managed_hostnames=managed_octets,
-            )
-
-        rev_body = rev_zone_tpl.render(
-            origin=rev_origin,
-            ttl="1D",
-            primary_ns=primary_ns,
-            admin_email=admin_email,
-            serial=serial,
-            nameservers=main_nameservers,
-            ptr_records=ptr_records,
-            preserved_ddns=preserved_rev,
-        )
-        remote_rev_path = posixpath.join(
-            pri_cfg.paths.named_data_dir, "master", f"{rev_origin}.zone"
-        )
-        manifest.files.append(
-            _write_generated_file(
-                output_dir=target_dir,
-                server_name=pri_name,
-                remote_path=remote_rev_path,
-                content=rev_body,
-            )
-        )
-        manifest.serials[rev_origin] = serial
-        manifest.preserved_ddns_counts[rev_origin] = len(preserved_rev)
-
-    # Render per-server named.conf, victor-zones.conf, and dhcpd.conf.
-    subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
-    dns_servers = [str(ip) for ip in inventory.network.dns_servers]
-    if not dns_servers:
-        dns_servers = [str(primary_ip), *(str(s) for s in secondary_ips)]
-
-    reserved_hosts = [
-        _DhcpHostView(
-            dhcp_name=f"{h.hostname}-{h.zone}" if h.zone == "lab" else h.hostname,
-            hostname=h.hostname,
-            mac=h.mac,
-            ip=str(h.ip),
-            zone=h.zone,
-        )
-        for h in inventory.hosts
-        if h.status != "retired" and h.mode == "reserved" and h.ip is not None and h.mac is not None
-    ]
-    reserved_hosts.sort(key=lambda item: (ipaddress.IPv4Address(item.ip), item.dhcp_name))
-
-    ddns_zone_names = [z.name for z in all_zones if z.ddns_enabled]
-    failover_enabled = bool(secondaries)
-
-    for idx, (srv_name, srv_cfg) in enumerate(config.servers.items()):
-        my_ip = (
-            primary_ip
-            if srv_cfg.role == "primary"
-            else _resolve_server_ip(srv_name, srv_cfg, inventory, idx)
-        )
-        peer_ip = (
-            (secondary_ips[0] if secondary_ips else primary_ip)
-            if srv_cfg.role == "primary"
-            else primary_ip
-        )
-        zones_include_path = posixpath.join(srv_cfg.paths.named_include_dir, "victor-zones.conf")
-
-        listen_addrs = ["127.0.0.1", str(my_ip)]
-        named_content = named_tpl.render(
-            role=srv_cfg.role,
-            named_data_dir=srv_cfg.paths.named_data_dir,
-            adguard_host=srv_cfg.adguard_host,
-            adguard_port=srv_cfg.adguard_port,
-            listen_on_addrs="; ".join(listen_addrs),
-            subnet_cidr=inventory.network.subnet_cidr,
-            secondary_ips=[str(s) for s in secondary_ips],
-            ddns_key_include=inventory.network.dhcp.ddns_key_include,
-            zones_include_path=zones_include_path,
-        )
-        manifest.files.append(
-            _write_generated_file(
-                output_dir=target_dir,
-                server_name=srv_name,
-                remote_path=srv_cfg.paths.named_conf,
-                content=named_content,
-            )
+        admin_email = (
+            main_zone_settings.admin_email
+            if main_zone_settings and main_zone_settings.admin_email
+            else f"hostmaster.{main_domain}."
         )
 
-        zones_content = zones_tpl.render(
-            role=srv_cfg.role,
-            zones=all_zones,
-            primary_ip=str(primary_ip),
-            secondary_ips=[str(s) for s in secondary_ips],
-            ddns_key_name=inventory.network.dhcp.ddns_key_name,
-        )
-        manifest.files.append(
-            _write_generated_file(
-                output_dir=target_dir,
-                server_name=srv_name,
-                remote_path=zones_include_path,
-                content=zones_content,
-            )
-        )
+        # Render primary master zone files.
+        forward_specs = [
+            ("main", main_domain, main_zone_settings, main_nameservers),
+            ("lab", lab_domain, lab_zone_settings, lab_nameservers),
+        ]
+        for z_key, domain, z_settings, z_ns in forward_specs:
+            z_hosts = [h for h in active_dns_hosts if h.zone == z_key]
+            extra = z_settings.extra_records if z_settings else []
+            managed_names = {h.hostname.lower() for h in z_hosts}
+            for h in z_hosts:
+                managed_names.update(a.lower() for a in h.aliases)
 
-        dhcpd_content = dhcpd_tpl.render(
-            role=srv_cfg.role,
-            dhcp=inventory.network.dhcp,
-            main_domain=main_domain,
-            lab_domain=lab_domain,
-            dns_servers_csv=", ".join(dns_servers),
-            ddns_key_include=inventory.network.dhcp.ddns_key_include,
-            failover_enabled=failover_enabled,
-            my_ip=str(my_ip),
-            peer_ip=str(peer_ip),
-            primary_ip=str(primary_ip),
-            ddns_zone_names=ddns_zone_names,
-            subnet_network=str(subnet.network_address),
-            subnet_netmask=str(subnet.netmask),
-            gateway=str(inventory.network.gateway) if inventory.network.gateway else None,
-            reserved_hosts=reserved_hosts,
-        )
-        manifest.files.append(
-            _write_generated_file(
-                output_dir=target_dir,
-                server_name=srv_name,
-                remote_path=srv_cfg.paths.dhcpd_conf,
-                content=dhcpd_content,
-            )
-        )
-
-    if validate:
-        manifest.validations.extend(
-            _self_audit_generated(config=config, inventory=inventory, output_dir=target_dir)
-        )
-        manifest.validations.extend(
-            _run_native_or_docker_validators(
-                config=config,
-                inventory=inventory,
-                output_dir=target_dir,
-                runner=runner or _default_runner,
-                bind9_image=bind9_image,
-                dhcpd_image=dhcpd_image,
-            )
-        )
-
-        failures = [v for v in manifest.validations if v.status == "fail"]
-        if failures:
-            summary = "; ".join(f"[{v.server}:{v.name}] {v.detail}" for v in failures)
-            raise BuildError(f"Generated config validation failed: {summary}")
-        if require_validation:
-            native_passes = [
-                v
-                for v in manifest.validations
-                if v.backend in ("local", "docker") and v.status == "pass"
-            ]
-            if not native_passes:
-                raise BuildError(
-                    "Validation was required (--require-validation), "
-                    "but no local or Docker bind9/dhcpd validators ran."
+            preserved: list[BindZoneRecord] = []
+            if domain in snapshot_zones:
+                preserved = extract_preserved_ddns_records(
+                    snapshot_zones[domain],
+                    origin=domain,
+                    managed_hostnames=managed_names,
                 )
 
-    (target_dir / "build-manifest.json").write_text(
-        manifest.model_dump_json(indent=2) + "\n",
-        encoding="utf-8",
-    )
+            ns_glue = _compute_ns_a_records(
+                origin=domain,
+                nameservers=z_ns,
+                hosts=z_hosts,
+                extra_records=extra,
+                primary_ip=primary_ip,
+                secondary_ips=secondary_ips,
+            )
+            zone_body = zone_file_tpl.render(
+                origin=domain,
+                ttl=z_settings.ttl if z_settings else "1D",
+                primary_ns=(
+                    z_settings.primary_ns if z_settings and z_settings.primary_ns else primary_ns
+                ),
+                admin_email=(
+                    z_settings.admin_email if z_settings and z_settings.admin_email else admin_email
+                ),
+                serial=serial,
+                nameservers=z_ns,
+                ns_a_records=ns_glue,
+                hosts=z_hosts,
+                extra_records=extra,
+                preserved_ddns=preserved,
+            )
+            remote_zone_path = posixpath.join(
+                pri_cfg.paths.named_data_dir, "master", f"{domain}.zone"
+            )
+            manifest.files.append(
+                _write_generated_file(
+                    output_dir=stage_build_dir,
+                    server_name=pri_name,
+                    remote_path=remote_zone_path,
+                    content=zone_body,
+                )
+            )
+            manifest.serials[domain] = serial
+            manifest.preserved_ddns_counts[domain] = len(preserved)
+
+        # Render reverse /24 PTR zone files on primary.
+        for rev_origin, rev_net in rev_specs:
+            ptr_records: list[tuple[str, str]] = []
+            managed_octets: set[str] = set()
+            for h in active_dns_hosts:
+                if h.ip is not None and h.ip in rev_net:
+                    octet = str(int(h.ip.packed[3]))
+                    domain = lab_domain if h.zone == "lab" else main_domain
+                    ptr_records.append((octet, f"{h.hostname}.{domain}"))
+                    managed_octets.add(octet)
+
+            preserved_rev: list[BindZoneRecord] = []
+            if rev_origin in snapshot_zones:
+                preserved_rev = extract_preserved_ddns_records(
+                    snapshot_zones[rev_origin],
+                    origin=rev_origin,
+                    managed_hostnames=managed_octets,
+                )
+
+            rev_settings = inventory.network.zones.get(rev_origin)
+            rev_body = rev_zone_tpl.render(
+                origin=rev_origin,
+                ttl=rev_settings.ttl if rev_settings else "1D",
+                primary_ns=primary_ns,
+                admin_email=admin_email,
+                serial=serial,
+                nameservers=main_nameservers,
+                ptr_records=ptr_records,
+                extra_records=rev_settings.extra_records if rev_settings else [],
+                preserved_ddns=preserved_rev,
+            )
+            remote_rev_path = posixpath.join(
+                pri_cfg.paths.named_data_dir, "master", f"{rev_origin}.zone"
+            )
+            manifest.files.append(
+                _write_generated_file(
+                    output_dir=stage_build_dir,
+                    server_name=pri_name,
+                    remote_path=remote_rev_path,
+                    content=rev_body,
+                )
+            )
+            manifest.serials[rev_origin] = serial
+            manifest.preserved_ddns_counts[rev_origin] = len(preserved_rev)
+
+        # Render per-server named.conf, victor-zones.conf, and dhcpd.conf.
+        subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
+        dns_servers = [str(ip) for ip in inventory.network.dns_servers]
+        if not dns_servers:
+            dns_servers = [str(primary_ip), *(str(s) for s in secondary_ips)]
+
+        reserved_hosts = [
+            _DhcpHostView(
+                dhcp_name=f"{h.hostname}-{h.zone}" if h.zone == "lab" else h.hostname,
+                hostname=h.hostname,
+                mac=h.mac,
+                ip=str(h.ip),
+                zone=h.zone,
+            )
+            for h in inventory.hosts
+            if h.status != "retired"
+            and h.mode == "reserved"
+            and h.ip is not None
+            and h.mac is not None
+        ]
+        reserved_hosts.sort(key=lambda item: (ipaddress.IPv4Address(item.ip), item.dhcp_name))
+
+        ddns_zone_names = [z.name for z in all_zones if z.ddns_enabled]
+        failover_enabled = bool(secondaries)
+
+        for idx, (srv_name, srv_cfg) in enumerate(server_items):
+            my_ip = (
+                primary_ip
+                if srv_cfg.role == "primary"
+                else _resolve_server_ip(srv_name, srv_cfg, inventory, idx)
+            )
+            peer_ip = (
+                (secondary_ips[0] if secondary_ips else primary_ip)
+                if srv_cfg.role == "primary"
+                else primary_ip
+            )
+            zones_include_path = posixpath.join(
+                srv_cfg.paths.named_include_dir, "victor-zones.conf"
+            )
+
+            listen_addrs = ["127.0.0.1", str(my_ip)]
+            named_content = named_tpl.render(
+                role=srv_cfg.role,
+                named_data_dir=srv_cfg.paths.named_data_dir,
+                adguard_host=srv_cfg.adguard_host,
+                adguard_port=srv_cfg.adguard_port,
+                listen_on_addrs="; ".join(listen_addrs),
+                subnet_cidr=inventory.network.subnet_cidr,
+                secondary_ips=[str(s) for s in secondary_ips],
+                ddns_key_include=inventory.network.dhcp.ddns_key_include,
+                zones_include_path=zones_include_path,
+            )
+            manifest.files.append(
+                _write_generated_file(
+                    output_dir=stage_build_dir,
+                    server_name=srv_name,
+                    remote_path=srv_cfg.paths.named_conf,
+                    content=named_content,
+                )
+            )
+
+            zones_content = zones_tpl.render(
+                role=srv_cfg.role,
+                zones=all_zones,
+                primary_ip=str(primary_ip),
+                secondary_ips=[str(s) for s in secondary_ips],
+                ddns_key_name=inventory.network.dhcp.ddns_key_name,
+            )
+            manifest.files.append(
+                _write_generated_file(
+                    output_dir=stage_build_dir,
+                    server_name=srv_name,
+                    remote_path=zones_include_path,
+                    content=zones_content,
+                )
+            )
+
+            dhcpd_content = dhcpd_tpl.render(
+                role=srv_cfg.role,
+                dhcp=inventory.network.dhcp,
+                main_domain=main_domain,
+                lab_domain=lab_domain,
+                dns_servers_csv=", ".join(dns_servers),
+                ddns_key_include=inventory.network.dhcp.ddns_key_include,
+                failover_enabled=failover_enabled,
+                my_ip=str(my_ip),
+                peer_ip=str(peer_ip),
+                primary_ip=str(primary_ip),
+                ddns_zone_names=ddns_zone_names,
+                subnet_network=str(subnet.network_address),
+                subnet_netmask=str(subnet.netmask),
+                gateway=str(inventory.network.gateway) if inventory.network.gateway else None,
+                reserved_hosts=reserved_hosts,
+            )
+            manifest.files.append(
+                _write_generated_file(
+                    output_dir=stage_build_dir,
+                    server_name=srv_name,
+                    remote_path=srv_cfg.paths.dhcpd_conf,
+                    content=dhcpd_content,
+                )
+            )
+
+        if validate:
+            manifest.validations.extend(
+                _self_audit_generated(
+                    config=config, inventory=inventory, output_dir=stage_build_dir
+                )
+            )
+            manifest.validations.extend(
+                _run_native_or_docker_validators(
+                    config=config,
+                    inventory=inventory,
+                    output_dir=stage_build_dir,
+                    runner=runner or _default_runner,
+                    bind9_image=bind9_image,
+                    dhcpd_image=dhcpd_image,
+                )
+            )
+
+            failures = [v for v in manifest.validations if v.status == "fail"]
+            if failures:
+                summary = "; ".join(f"[{v.server}:{v.name}] {v.detail}" for v in failures)
+                raise BuildError(f"Generated config validation failed: {summary}")
+            if require_validation:
+                native_passes = [
+                    v
+                    for v in manifest.validations
+                    if v.backend in ("local", "docker") and v.status == "pass"
+                ]
+                if not native_passes:
+                    raise BuildError(
+                        "Validation was required (--require-validation), "
+                        "but no local or Docker bind9/dhcpd validators ran."
+                    )
+
+        (stage_build_dir / "build-manifest.json").write_text(
+            manifest.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        # Promote verified staging build into target_dir only after all checks pass.
+        had_gitkeep = (target_dir / ".gitkeep").is_file()
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        stage_build_dir.rename(target_dir)
+        if had_gitkeep:
+            (target_dir / ".gitkeep").touch()
+    except BaseException:
+        shutil.rmtree(stage_build_dir, ignore_errors=True)
+        raise
+
     return manifest

@@ -1,13 +1,13 @@
 [project]
 name = "victor"
 version = "0.1.0"
-description = "Victor the Cleaner — DevOps-grade CLI for auditing, reconciling, generating, and deploying BIND9 + ISC DHCP homelab configs."
+description = "Victor — DevOps-first CLI for auditing, reconciling, generating, and deploying BIND9 + ISC DHCP homelab configs."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 keywords = ["bind9", "dhcp", "dns", "gitops", "homelab", "sles15"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: System Administrators",
     "License :: OSI Approved :: MIT License",

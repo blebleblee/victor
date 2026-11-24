@@ -435,7 +435,10 @@ def reconcile_discovery(
         if obs.mac is not None and obs.mac in by_mac:
             matched = by_mac[obs.mac]
         elif obs.ip in by_ip:
-            matched = by_ip[obs.ip]
+            candidate = by_ip[obs.ip]
+            # Only match by IP alone if observation has no MAC or existing static host lacks a MAC.
+            if obs.mac is None or candidate.mac is None:
+                matched = candidate
 
         if matched is None:
             if obs.mac is not None and obs.mac in retired_by_mac:

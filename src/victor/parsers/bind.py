@@ -44,6 +44,7 @@ class NamedConfig(BaseModel):
     also_notify: list[str] = Field(default_factory=list)
     dnssec_validation: str | None = None
     keys: list[str] = Field(default_factory=list)
+    key_includes: list[str] = Field(default_factory=list)
     zones: dict[str, BindZoneConfig] = Field(default_factory=dict)
     included_files: list[str] = Field(default_factory=list)
     missing_includes: list[str] = Field(default_factory=list)
@@ -353,6 +354,9 @@ def parse_named_conf(
                     )
                     if inc_path not in visited:
                         visited.add(inc_path)
+                        inc_name = posixpath.basename(inc_path).lower()
+                        if inc_name.endswith(".key") or "tsig" in inc_name:
+                            config.key_includes.append(inc_path)
                         loaded = file_loader(inc_path) if file_loader is not None else None
                         if loaded is None:
                             config.missing_includes.append(inc_path)

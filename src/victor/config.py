@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, IPvAnyAddress, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 class ServerPaths(BaseModel):
@@ -36,6 +36,10 @@ class ServerConfig(BaseModel):
     user: str | None = Field(default=None, description="SSH user; falls back to ~/.ssh/config")
     key_path: Path | None = Field(default=None, description="Optional explicit SSH private key")
     use_sudo: bool = Field(default=False, description="Prefix privileged commands with sudo -n")
+    strict_host_key_checking: bool = Field(
+        default=True,
+        description="Reject unknown SSH host keys not present in known_hosts",
+    )
     adguard_host: str = Field(default="127.0.0.1")
     adguard_port: int = Field(default=5353, ge=1, le=65535)
     paths: ServerPaths = Field(default_factory=ServerPaths)
@@ -48,7 +52,6 @@ class NetworkPolicy(BaseModel):
     main_domain: str = Field(default="home.arpa")
     lab_domain: str = Field(default="lab.home.arpa")
     ddns_zones: list[str] = Field(default_factory=list)
-    dns_listen_ips: list[IPvAnyAddress] = Field(default_factory=list)
 
     @field_validator("subnet_cidr")
     @classmethod

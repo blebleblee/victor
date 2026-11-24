@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import posixpath
 import re
 import shlex
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from victor.build import BuildManifest, extract_preserved_ddns_records
+from victor.build import BuildManifest, extract_preserved_ddns_records, reverse_subnets_for_cidr
 from victor.config import ServerConfig, VictorConfig
 from victor.inventory import inventory_dir_path, inventory_exists, load_inventory
 from victor.parsers.bind import parse_zone_file
@@ -53,6 +54,7 @@ class ServerDeployResult(BaseModel):
     backup_dir: str | None = None
     files_changed: int = 0
     files_unchanged: int = 0
+    skipped_unchanged: bool = False
     frozen_zones: list[str] = Field(default_factory=list)
     validated: bool = False
     swapped: bool = False
@@ -75,50 +77,60 @@ class DeployReport(BaseModel):
     servers: dict[str, ServerDeployResult] = Field(default_factory=dict)
 
 
-def _load_generated_targets(
+def _load_verified_manifest_targets(
     config: VictorConfig,
     *,
     generated_dir: Path,
     server_filter: str | None,
-) -> dict[str, list[tuple[str, bytes]]]:
-    """Load generated `(remote_path, bytes)` pairs grouped by server."""
+) -> tuple[dict[str, list[tuple[str, bytes]]], list[str], dict[str, int]]:
+    """Load and SHA-256 verify generated files against `build-manifest.json`."""
     if not generated_dir.is_dir():
         raise DeployError(
             f"Generated directory not found at {generated_dir}. Run 'victor build' first."
         )
 
-    targets: dict[str, list[tuple[str, bytes]]] = {}
     manifest_path = generated_dir / "build-manifest.json"
-    if manifest_path.is_file():
-        manifest = BuildManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-        for entry in manifest.files:
-            if server_filter is not None and entry.server != server_filter:
-                continue
-            if entry.server not in config.servers:
-                continue
-            local_file = generated_dir / entry.local_rel_path
-            if not local_file.is_file():
-                raise DeployError(f"Generated file listed in manifest missing: {local_file}")
-            targets.setdefault(entry.server, []).append(
-                (entry.remote_path, local_file.read_bytes())
+    if not manifest_path.is_file():
+        raise DeployError(
+            f"Verified build-manifest.json not found under {generated_dir}. "
+            "Run 'victor build' before deploying."
+        )
+
+    manifest = BuildManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    if not manifest.validation_passed:
+        raise DeployError("Build manifest indicates validation did not pass; refusing to deploy.")
+    if any(v.status == "fail" for v in manifest.validations):
+        raise DeployError("Build manifest contains failed validations; refusing to deploy.")
+
+    targets: dict[str, list[tuple[str, bytes]]] = {}
+    for entry in manifest.files:
+        if server_filter is not None and entry.server != server_filter:
+            continue
+        if entry.server not in config.servers:
+            continue
+        local_file = generated_dir / entry.local_rel_path
+        if not local_file.is_file():
+            raise DeployError(f"Generated file listed in manifest missing: {local_file}")
+        data = local_file.read_bytes()
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if actual_sha != entry.sha256:
+            raise DeployError(
+                f"SHA-256 mismatch for {local_file} "
+                f"(expected {entry.sha256[:12]}, got {actual_sha[:12]}). Re-run 'victor build'."
             )
-    else:
-        for srv_name in config.servers:
-            if server_filter is not None and srv_name != server_filter:
-                continue
-            srv_dir = generated_dir / srv_name
-            if not srv_dir.is_dir():
-                continue
-            for file_path in sorted(srv_dir.rglob("*")):
-                if file_path.is_file():
-                    rel = file_path.relative_to(srv_dir).as_posix()
-                    targets.setdefault(srv_name, []).append((f"/{rel}", file_path.read_bytes()))
+        targets.setdefault(entry.server, []).append((entry.remote_path, data))
 
     if not targets:
         raise DeployError(
             f"No generated configs found under {generated_dir}. Run 'victor build' first."
         )
-    return targets
+
+    ddns_zones = list(manifest.ddns_zones)
+    if not ddns_zones and config.network.ddns_zones:
+        ddns_zones = [z.rstrip(".") for z in config.network.ddns_zones]
+        ddns_zones.extend(rev for rev, _ in reverse_subnets_for_cidr(config.network.subnet_cidr))
+
+    return targets, ddns_zones, dict(manifest.serials)
 
 
 def _ordered_server_names(config: VictorConfig, selected: set[str]) -> list[str]:
@@ -132,30 +144,38 @@ def _ordered_server_names(config: VictorConfig, selected: set[str]) -> list[str]
     return secondaries + primaries
 
 
+def _bump_zone_soa_serial(zone_text: str, *, origin: str, min_serial: int) -> str:
+    """Bump SOA serial inside `zone_text` to at least `min_serial`."""
+    parsed = parse_zone_file(zone_text, origin=origin)
+    if parsed.soa is None or parsed.soa.serial >= min_serial:
+        return zone_text
+    old_serial = parsed.soa.serial
+    updated = re.sub(
+        rf"\b{old_serial}\b(?=\s*;\s*serial|\s+\d|\s*\))",
+        str(min_serial),
+        zone_text,
+        count=1,
+    )
+    if updated == zone_text:
+        updated = re.sub(rf"\b{old_serial}\b", str(min_serial), zone_text, count=1)
+    return updated
+
+
 def _splice_live_ddns_and_serial(
     *,
     generated_text: str,
     live_frozen_text: str,
     zone_name: str,
     managed_hostnames: set[str],
-) -> tuple[str, int]:
+) -> tuple[str, int, int]:
     """Ensure generated zone preserves live frozen DHCID records and bumps SOA serial."""
     gen_parsed = parse_zone_file(generated_text, origin=zone_name)
     live_parsed = parse_zone_file(live_frozen_text, origin=zone_name)
     gen_serial = gen_parsed.soa.serial if gen_parsed.soa else 1
     live_serial = live_parsed.soa.serial if live_parsed.soa else 0
 
-    updated = generated_text
-    if live_serial >= gen_serial:
-        new_serial = live_serial + 1
-        updated = re.sub(
-            rf"\b{gen_serial}\b(?=\s*;\s*serial)",
-            str(new_serial),
-            updated,
-            count=1,
-        )
-    else:
-        new_serial = gen_serial
+    new_serial = max(gen_serial, live_serial + 1) if live_serial >= gen_serial else gen_serial
+    updated = _bump_zone_soa_serial(generated_text, origin=zone_name, min_serial=new_serial)
 
     existing_dhcid = {r.fqdn for r in gen_parsed.records if r.rtype == "DHCID"}
     live_records = extract_preserved_ddns_records(
@@ -174,7 +194,7 @@ def _splice_live_ddns_and_serial(
         updated += "\n; Live DDNS records preserved during deploy (ADR 0002)\n"
         updated += "\n".join(extra_lines) + "\n"
 
-    return updated, len(extra_lines)
+    return updated, len(extra_lines), new_serial
 
 
 def _compute_unified_diff(
@@ -210,6 +230,15 @@ def _compute_unified_diff(
     )
 
 
+def _create_remote_stage_dir(transport: RemoteTransport, deploy_id: str) -> str:
+    res = transport.run("mktemp -d /tmp/victor-stage.XXXXXX")
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip().splitlines()[-1]
+    fallback = f"/tmp/victor-stage-{deploy_id}"
+    transport.run(f"mkdir -p {shlex.quote(fallback)}")
+    return fallback
+
+
 def _run_remote_validation(
     *,
     transport: RemoteTransport,
@@ -218,7 +247,6 @@ def _run_remote_validation(
     zone_files: list[tuple[str, str]],
 ) -> None:
     """Validate staged configs on the target server before swapping live files."""
-    # Preserve existing TSIG key files inside stage chroot so named-checkconf can resolve includes.
     inc_dir = server_cfg.paths.named_include_dir
     stage_inc = posixpath.join(stage_dir, inc_dir.lstrip("/"))
     transport.run(
@@ -259,6 +287,7 @@ def _run_smoke_checks(
     server_name: str,
     server_cfg: ServerConfig,
     config: VictorConfig,
+    smoke_zones: list[str],
     smoke_domain: str,
 ) -> list[SmokeCheckResult]:
     checks: list[SmokeCheckResult] = []
@@ -281,10 +310,7 @@ def _run_smoke_checks(
         )
     )
 
-    for domain in (
-        config.network.main_domain.rstrip("."),
-        config.network.lab_domain.rstrip("."),
-    ):
+    for domain in smoke_zones:
         soa_res = transport.run(f"dig @127.0.0.1 {shlex.quote(domain)} SOA +short +time=2 +tries=1")
         soa_ok = soa_res.returncode == 0 and bool(soa_res.stdout.strip())
         checks.append(
@@ -322,39 +348,100 @@ def _rollback_server(
     transport: RemoteTransport,
     server_cfg: ServerConfig,
     backup_dir: str,
+    stage_dir: str,
     backed_up_paths: list[str],
     created_paths: list[str],
     frozen_zones: list[str],
+    thawed_zones: list[str],
+    deployed_serials: dict[str, int],
     result: ServerDeployResult,
 ) -> None:
-    """Restore backed-up configs, delete newly created files, thaw, and reload services."""
+    """Re-freeze DDNS zones, restore backups (bumping serial if needed), thaw, and reload."""
+    rollback_ok = True
+
+    # Re-freeze any DDNS zones that were already thawed before restoring zone files (ADR 0002).
+    if server_cfg.role == "primary":
+        for zone in thawed_zones:
+            if zone not in frozen_zones:
+                fr_res = transport.run(f"rndc freeze {shlex.quote(zone)}", sudo=True)
+                if fr_res.returncode == 0:
+                    frozen_zones.append(zone)
+                else:
+                    rollback_ok = False
+                    result.warnings.append(
+                        f"Rollback rndc freeze '{zone}' failed: {fr_res.stderr.strip()}"
+                    )
+
     for remote_path in backed_up_paths:
         backup_file = posixpath.join(backup_dir, remote_path.lstrip("/"))
+        if server_cfg.role == "primary" and remote_path.endswith(".zone"):
+            zone_origin = posixpath.basename(remote_path)[: -len(".zone")]
+            deployed_ser = deployed_serials.get(zone_origin, 0)
+            if deployed_ser > 0 and transport.file_exists(backup_file):
+                raw_backup = transport.read_bytes(backup_file).decode("utf-8", errors="replace")
+                bumped = _bump_zone_soa_serial(
+                    raw_backup, origin=zone_origin, min_serial=deployed_ser + 1
+                )
+                if bumped != raw_backup:
+                    staged_restore = posixpath.join(stage_dir, "rollback", remote_path.lstrip("/"))
+                    transport.write_bytes(staged_restore, bumped.encode("utf-8"))
+                    cp_res = transport.run(
+                        f"cp {shlex.quote(staged_restore)} {shlex.quote(remote_path)}",
+                        sudo=True,
+                    )
+                    if cp_res.returncode != 0:
+                        rollback_ok = False
+                        result.warnings.append(
+                            f"Rollback restore failed for {remote_path}: {cp_res.stderr.strip()}"
+                        )
+                    continue
+
         cp_res = transport.run(
             f"cp -p {shlex.quote(backup_file)} {shlex.quote(remote_path)}",
             sudo=True,
         )
         if cp_res.returncode != 0:
+            rollback_ok = False
             result.warnings.append(
                 f"Rollback copy failed for {remote_path}: {cp_res.stderr.strip()}"
             )
 
     for created in created_paths:
-        transport.run(f"rm -f {shlex.quote(created)}", sudo=True)
+        rm_res = transport.run(f"rm -f {shlex.quote(created)}", sudo=True)
+        if rm_res.returncode != 0:
+            rollback_ok = False
+            result.warnings.append(
+                f"Rollback cleanup failed for {created}: {rm_res.stderr.strip()}"
+            )
 
     for zone in list(reversed(frozen_zones)):
-        transport.run(f"rndc thaw {shlex.quote(zone)}", sudo=True)
+        th_res = transport.run(f"rndc thaw {shlex.quote(zone)}", sudo=True)
+        if th_res.returncode != 0:
+            rollback_ok = False
+            result.warnings.append(f"Rollback rndc thaw '{zone}' failed: {th_res.stderr.strip()}")
     frozen_zones.clear()
 
-    transport.run(
+    n_res = transport.run(
         f"systemctl reload-or-restart {shlex.quote(server_cfg.paths.named_service)}",
         sudo=True,
     )
-    transport.run(
+    if n_res.returncode != 0:
+        rollback_ok = False
+        result.warnings.append(
+            f"Rollback reload failed for {server_cfg.paths.named_service}: {n_res.stderr.strip()}"
+        )
+
+    d_res = transport.run(
         f"systemctl restart {shlex.quote(server_cfg.paths.dhcpd_service)}",
         sudo=True,
     )
-    result.rolled_back = True
+    if d_res.returncode != 0:
+        rollback_ok = False
+        result.warnings.append(
+            f"Rollback restart failed for {server_cfg.paths.dhcpd_service}: {d_res.stderr.strip()}"
+        )
+
+    result.rolled_back = rollback_ok
 
 
 def deploy_workspace(
@@ -366,6 +453,7 @@ def deploy_workspace(
     dry_run: bool = False,
     auto_approve: bool = False,
     freeze_ddns: bool = True,
+    force_reload: bool = False,
     smoke_domain: str = ".",
     confirm_callback: ConfirmCallback | None = None,
     transport_factory: TransportFactory | None = None,
@@ -373,7 +461,9 @@ def deploy_workspace(
 ) -> DeployReport:
     """Deploy generated BIND9 & ISC DHCP configs atomically with auto-rollback."""
     gen_root = generated_dir or (base_dir / config.workspace.generated_dir)
-    targets = _load_generated_targets(config, generated_dir=gen_root, server_filter=server_filter)
+    targets, ddns_zones, deployed_serials = _load_verified_manifest_targets(
+        config, generated_dir=gen_root, server_filter=server_filter
+    )
     deploy_id = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
     report = DeployReport(deploy_id=deploy_id, dry_run=dry_run)
 
@@ -390,12 +480,13 @@ def deploy_workspace(
     ordered_names = _ordered_server_names(config, set(targets))
     transports: dict[str, RemoteTransport] = {}
     frozen_by_server: dict[str, list[str]] = {}
+    thawed_by_server: dict[str, list[str]] = {}
     backups_by_server: dict[str, tuple[str, list[str], list[str]]] = {}
     stage_dirs: dict[str, str] = {}
     final_payloads: dict[str, list[tuple[str, bytes]]] = {}
 
     try:
-        # Phase 1: Connect, freeze DDNS zones on primary, splice live DDNS records, compute diffs.
+        # Phase 1: Connect and compute unified diffs READ-ONLY (never freeze during dry-run/prompt).
         for srv_name in ordered_names:
             srv_cfg = config.servers[srv_name]
             tr = factory(srv_cfg)
@@ -403,45 +494,11 @@ def deploy_workspace(
             srv_res = ServerDeployResult(server=srv_name, role=srv_cfg.role)
             report.servers[srv_name] = srv_res
 
-            frozen_zones: list[str] = []
-            if freeze_ddns and srv_cfg.role == "primary":
-                for zone in config.network.ddns_zones:
-                    fr_res = tr.run(f"rndc freeze {shlex.quote(zone)}", sudo=True)
-                    if fr_res.returncode == 0:
-                        frozen_zones.append(zone)
-                    else:
-                        detail = (
-                            fr_res.stderr or fr_res.stdout
-                        ).strip() or f"exit {fr_res.returncode}"
-                        srv_res.warnings.append(f"rndc freeze '{zone}' skipped/warn: {detail}")
-                srv_res.frozen_zones = list(frozen_zones)
-            frozen_by_server[srv_name] = frozen_zones
-
             srv_files: list[tuple[str, bytes]] = []
             for remote_path, content_bytes in targets[srv_name]:
                 existing: bytes | None = None
                 if tr.file_exists(remote_path):
                     existing = tr.read_bytes(remote_path)
-
-                # Preserve newly added live DHCID entries on frozen primary DDNS zone files.
-                if (
-                    srv_cfg.role == "primary"
-                    and existing is not None
-                    and remote_path.endswith(".zone")
-                ):
-                    zone_origin = posixpath.basename(remote_path)[: -len(".zone")]
-                    if zone_origin in frozen_zones:
-                        spliced, added_cnt = _splice_live_ddns_and_serial(
-                            generated_text=content_bytes.decode("utf-8"),
-                            live_frozen_text=existing.decode("utf-8", errors="replace"),
-                            zone_name=zone_origin,
-                            managed_hostnames=managed_hostnames,
-                        )
-                        content_bytes = spliced.encode("utf-8")
-                        if added_cnt > 0:
-                            srv_res.warnings.append(
-                                f"Preserved {added_cnt} live DDNS record(s) in '{zone_origin}'."
-                            )
 
                 diff = _compute_unified_diff(
                     server=srv_name,
@@ -469,14 +526,64 @@ def deploy_workspace(
                 report.succeeded = False
                 return report
 
-        # Phase 2: Timestamped backup, SFTP staging, and remote validation BEFORE live swap.
+        active_servers = [
+            srv_name
+            for srv_name in ordered_names
+            if force_reload or report.servers[srv_name].files_changed > 0
+        ]
         for srv_name in ordered_names:
+            if srv_name not in active_servers:
+                report.servers[srv_name].skipped_unchanged = True
+
+        if not active_servers:
+            report.succeeded = True
+            return report
+
+        # Phase 2: Freeze DDNS zones (forward + reverse), splice live DHCID, backup & validate.
+        for srv_name in active_servers:
             srv_cfg = config.servers[srv_name]
             tr = transports[srv_name]
             srv_res = report.servers[srv_name]
 
+            frozen_zones: list[str] = []
+            if freeze_ddns and srv_cfg.role == "primary":
+                for zone in ddns_zones:
+                    fr_res = tr.run(f"rndc freeze {shlex.quote(zone)}", sudo=True)
+                    if fr_res.returncode == 0:
+                        frozen_zones.append(zone)
+                    else:
+                        detail = (
+                            fr_res.stderr or fr_res.stdout
+                        ).strip() or f"exit {fr_res.returncode}"
+                        srv_res.warnings.append(f"rndc freeze '{zone}' skipped/warn: {detail}")
+                srv_res.frozen_zones = list(frozen_zones)
+            frozen_by_server[srv_name] = frozen_zones
+            thawed_by_server[srv_name] = []
+
+            if srv_cfg.role == "primary" and frozen_zones:
+                refreshed_payloads: list[tuple[str, bytes]] = []
+                for remote_path, content_bytes in final_payloads[srv_name]:
+                    if remote_path.endswith(".zone") and tr.file_exists(remote_path):
+                        zone_origin = posixpath.basename(remote_path)[: -len(".zone")]
+                        if zone_origin in frozen_zones:
+                            live_bytes = tr.read_bytes(remote_path)
+                            spliced, added_cnt, new_serial = _splice_live_ddns_and_serial(
+                                generated_text=content_bytes.decode("utf-8"),
+                                live_frozen_text=live_bytes.decode("utf-8", errors="replace"),
+                                zone_name=zone_origin,
+                                managed_hostnames=managed_hostnames,
+                            )
+                            content_bytes = spliced.encode("utf-8")
+                            deployed_serials[zone_origin] = new_serial
+                            if added_cnt > 0:
+                                srv_res.warnings.append(
+                                    f"Preserved {added_cnt} live DDNS record(s) in '{zone_origin}'."
+                                )
+                    refreshed_payloads.append((remote_path, content_bytes))
+                final_payloads[srv_name] = refreshed_payloads
+
             backup_dir = f"/var/backups/victor/{deploy_id}"
-            stage_dir = f"/tmp/victor-stage-{deploy_id}"
+            stage_dir = _create_remote_stage_dir(tr, deploy_id)
             stage_dirs[srv_name] = stage_dir
             srv_res.backup_dir = backup_dir
 
@@ -484,7 +591,6 @@ def deploy_workspace(
             created: list[str] = []
             zone_files: list[tuple[str, str]] = []
 
-            # Back up target files + /etc/sysconfig/dhcpd for safety
             backup_candidates = [rp for rp, _ in final_payloads[srv_name]]
             if srv_cfg.paths.dhcpd_sysconfig not in backup_candidates:
                 backup_candidates.append(srv_cfg.paths.dhcpd_sysconfig)
@@ -525,14 +631,24 @@ def deploy_workspace(
             srv_res.validated = True
 
         # Phase 3: Swap live files, thaw DDNS zones, reload/restart services, smoke test.
+        smoke_zones: list[str] = [
+            config.network.main_domain.rstrip("."),
+            config.network.lab_domain.rstrip("."),
+        ]
+        for z in ddns_zones:
+            if z not in smoke_zones:
+                smoke_zones.append(z)
+
         swapped_servers: list[str] = []
         try:
-            for srv_name in ordered_names:
+            for srv_name in active_servers:
                 srv_cfg = config.servers[srv_name]
                 tr = transports[srv_name]
                 srv_res = report.servers[srv_name]
                 stage_dir = stage_dirs[srv_name]
 
+                # Mark swapped BEFORE first live copy so even partial swaps roll back cleanly.
+                swapped_servers.append(srv_name)
                 for remote_path, _ in final_payloads[srv_name]:
                     staged_path = posixpath.join(stage_dir, remote_path.lstrip("/"))
                     parent = posixpath.dirname(remote_path)
@@ -546,9 +662,7 @@ def deploy_workspace(
                             f"[{srv_name}] Failed to swap {remote_path}: {swap_res.stderr.strip()}"
                         )
                 srv_res.swapped = True
-                swapped_servers.append(srv_name)
 
-                # Thaw primary DDNS zones before/with named reload.
                 frozen = frozen_by_server.get(srv_name, [])
                 for zone in list(reversed(frozen)):
                     thaw_res = tr.run(f"rndc thaw {shlex.quote(zone)}", sudo=True)
@@ -557,6 +671,7 @@ def deploy_workspace(
                             f"[{srv_name}] Failed to thaw zone '{zone}': {thaw_res.stderr.strip()}"
                         )
                     frozen.remove(zone)
+                    thawed_by_server[srv_name].append(zone)
 
                 named_reload = tr.run(
                     f"systemctl reload-or-restart {shlex.quote(srv_cfg.paths.named_service)}",
@@ -579,8 +694,7 @@ def deploy_workspace(
                     )
                 srv_res.reloaded = True
 
-            # Smoke tests across all deployed servers.
-            for srv_name in ordered_names:
+            for srv_name in active_servers:
                 srv_cfg = config.servers[srv_name]
                 tr = transports[srv_name]
                 srv_res = report.servers[srv_name]
@@ -589,6 +703,7 @@ def deploy_workspace(
                     server_name=srv_name,
                     server_cfg=srv_cfg,
                     config=config,
+                    smoke_zones=smoke_zones,
                     smoke_domain=smoke_domain,
                 )
                 srv_res.smoke_checks = checks
@@ -607,14 +722,18 @@ def deploy_workspace(
                     transport=transports[srv_name],
                     server_cfg=config.servers[srv_name],
                     backup_dir=backup_dir,
+                    stage_dir=stage_dirs[srv_name],
                     backed_up_paths=backed_up,
                     created_paths=created,
                     frozen_zones=frozen_by_server.get(srv_name, []),
+                    thawed_zones=thawed_by_server.get(srv_name, []),
+                    deployed_serials=deployed_serials,
                     result=report.servers[srv_name],
                 )
-            report.rolled_back = any(r.rolled_back for r in report.servers.values())
+            report.rolled_back = bool(swapped_servers) and all(
+                report.servers[s].rolled_back for s in swapped_servers
+            )
     finally:
-        # Ensure any still-frozen zones are thawed and staging directories are removed.
         for srv_name, frozen in frozen_by_server.items():
             cleanup_tr = transports.get(srv_name)
             if cleanup_tr is None:
@@ -627,7 +746,7 @@ def deploy_workspace(
                     )
             cleanup_stage = stage_dirs.get(srv_name)
             if cleanup_stage:
-                cleanup_tr.run(f"rm -rf {shlex.quote(cleanup_stage)}", sudo=False)
+                cleanup_tr.run(f"rm -rf {shlex.quote(cleanup_stage)}", sudo=True)
 
         for cleanup_tr in transports.values():
             cleanup_tr.close()

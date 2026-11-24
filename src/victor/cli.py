@@ -202,6 +202,22 @@ def init(
     example_path = root / "victor.example.yaml"
     example_path.write_text(example_content, encoding="utf-8")
 
+    gitignore_path = root / ".gitignore"
+    if not gitignore_path.exists() or force:
+        gitignore_path.write_text(
+            "# Victor workspace secrets & ephemeral build artifacts\n"
+            ".env\n"
+            ".env.*\n"
+            "!.env.example\n"
+            "*.key\n"
+            "*.pem\n"
+            "*tsig*\n"
+            "victor.local.yaml\n"
+            "generated/\n"
+            "!generated/.gitkeep\n",
+            encoding="utf-8",
+        )
+
     config_path = root / "victor.yaml"
     if config_path.exists() and not force:
         console.print(
@@ -1130,6 +1146,13 @@ def deploy(
         bool,
         typer.Option("--no-freeze", help="Skip rndc freeze/thaw around DDNS zones."),
     ] = False,
+    force_reload: Annotated[
+        bool,
+        typer.Option(
+            "--force-reload",
+            help="Force backup, reload, and smoke tests even when no file diffs exist.",
+        ),
+    ] = False,
     smoke_domain: Annotated[
         str,
         typer.Option("--smoke-domain", help="Domain queried for AdGuard upstream smoke test."),
@@ -1174,6 +1197,7 @@ def deploy(
             dry_run=dry_run,
             auto_approve=yes,
             freeze_ddns=not no_freeze,
+            force_reload=force_reload,
             smoke_domain=smoke_domain,
             confirm_callback=_confirm,
         )

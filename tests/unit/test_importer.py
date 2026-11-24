@@ -112,7 +112,7 @@ def test_import_snapshot_bootstraps_yaml_inventory(tmp_path: Path) -> None:
     assert inv.network.gateway == ipaddress.IPv4Address("192.168.0.1")
     assert inv.network.dhcp.dynamic_pools[0].start == ipaddress.IPv4Address("192.168.1.100")
     assert inv.network.zones["main"].serial == 2026112405
-    assert inv.network.zones["main"].extra_records[0].owner == "ext"
+    assert inv.network.zones["main"].extra_records[0].owner == "ext.home.arpa."
 
     by_name = {(h.hostname, h.zone): h for h in inv.hosts}
     assert by_name[("nas", "main")].mode == "reserved"
@@ -146,3 +146,64 @@ def test_import_requires_force_or_merge_and_merge_preserves_rooms(tmp_path: Path
     assert "lab" in reloaded.rooms
     k3s = next(h for h in reloaded.hosts if h.hostname == "k3s-1")
     assert k3s.room == "lab"
+
+
+def test_import_preserves_authoritative_false_ddns_keys_and_reverse_extra_records(
+    tmp_path: Path,
+) -> None:
+    snap_id = "20261124T192500Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named" / "master").mkdir(parents=True)
+
+    (files / "etc" / "named.conf").write_text(
+        """options { directory "/var/lib/named"; };
+include "/etc/named.d/ddns.key";
+zone "home.arpa" { type master; file "master/home.arpa.zone"; };
+zone "0.168.192.in-addr.arpa" { type master; file "master/0.168.192.in-addr.arpa.zone"; };
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "home.arpa.zone").write_text(
+        """$ORIGIN home.arpa.
+$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+$ORIGIN sub.home.arpa.
+svc IN TXT "v=1"
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "0.168.192.in-addr.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+1 IN PTR gateway.home.arpa.
+""",
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.conf").write_text(
+        """ddns-update-style standard;
+include "/etc/named.d/ddns.key";
+zone home.arpa. {
+    primary 192.168.0.2;
+    key dhcp-ddns-key;
+}
+subnet 192.168.0.0 netmask 255.255.254.0 {}
+""",
+        encoding="utf-8",
+    )
+
+    import_snapshot_to_inventory(_config(), base_dir=tmp_path)
+    inv = load_inventory(tmp_path / "inventory")
+    assert inv.network.dhcp.authoritative is False
+    assert inv.network.dhcp.ddns_key_name == "dhcp-ddns-key"
+    assert inv.network.dhcp.ddns_key_include == "/etc/named.d/ddns.key"
+    assert inv.network.zones["main"].extra_records[0].owner == "svc.sub.home.arpa."
+    assert "0.168.192.in-addr.arpa" in inv.network.zones
+    assert (
+        inv.network.zones["0.168.192.in-addr.arpa"].extra_records[0].rdata == "gateway.home.arpa."
+    )

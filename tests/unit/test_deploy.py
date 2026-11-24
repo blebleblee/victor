@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from victor.build import build_configs
+from victor.build import BuildManifest, build_configs
 from victor.config import ServerConfig, VictorConfig
 from victor.deploy import DeployError, deploy_workspace
 from victor.inventory import (
@@ -21,6 +21,7 @@ from victor.inventory import (
     NetworkInventory,
     save_inventory,
 )
+from victor.parsers.bind import parse_zone_file
 from victor.transport import CommandResult, RemoteTransport
 
 
@@ -33,13 +34,16 @@ class FakeDeployTransport(RemoteTransport):
         *,
         files: dict[str, bytes] | None = None,
         fail_command_prefix: str | None = None,
+        fail_on_swap_target: str | None = None,
         fail_smoke_dig: bool = False,
     ) -> None:
         self.server = server
         self.files: dict[str, bytes] = dict(files or {})
         self.fail_command_prefix = fail_command_prefix
+        self.fail_on_swap_target = fail_on_swap_target
         self.fail_smoke_dig = fail_smoke_dig
         self.commands: list[str] = []
+        self.stage_counter = 0
         self.closed = False
 
     def run(self, command: str, *, sudo: bool = False) -> CommandResult:
@@ -49,22 +53,27 @@ class FakeDeployTransport(RemoteTransport):
         if self.fail_command_prefix and command.startswith(self.fail_command_prefix):
             return CommandResult(full, 1, "", f"Simulated failure for {command}")
 
-        # Handle `mkdir -p <dir> && cp [-p] <src> <dst>`
+        if command.startswith("mktemp -d "):
+            self.stage_counter += 1
+            path = f"/tmp/victor-stage.test{self.stage_counter}"
+            return CommandResult(full, 0, path + "\n", "")
+
         if " && cp " in command:
             _, cp_part = command.split(" && ", maxsplit=1)
             tokens = shlex.split(cp_part)
-            # cp -p src dst  OR  cp src dst
             src, dst = tokens[-2], tokens[-1]
+            if self.fail_on_swap_target and dst == self.fail_on_swap_target:
+                return CommandResult(full, 1, "", f"Simulated partial swap failure on {dst}")
             if src not in self.files:
                 return CommandResult(full, 1, "", f"Missing source {src}")
             self.files[dst] = self.files[src]
             return CommandResult(full, 0, "", "")
 
-        if command.startswith("cp -p "):
+        if command.startswith("cp -p ") or command.startswith("cp "):
             tokens = shlex.split(command)
             src, dst = tokens[-2], tokens[-1]
             if src not in self.files:
-                return CommandResult(full, 1, "", f"Missing backup {src}")
+                return CommandResult(full, 1, "", f"Missing source {src}")
             self.files[dst] = self.files[src]
             return CommandResult(full, 0, "", "")
 
@@ -165,25 +174,18 @@ def _build_sample(tmp_path: Path) -> None:
     )
 
 
-def test_deploy_dry_run_does_not_modify_servers_and_splices_live_ddns(tmp_path: Path) -> None:
+def test_deploy_dry_run_never_freezes_or_modifies_servers(tmp_path: Path) -> None:
     _build_sample(tmp_path)
-    live_zone = (
-        b"$ORIGIN home.arpa.\n$TTL 1D\n"
-        b"@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112450 3H 15M 1W 1D )\n"
-        b"  IN NS ns1.home.arpa.\n"
-        b"live-guest IN A 192.168.1.140\n"
-        b"           IN DHCID ( AABBCCDD )\n"
-    )
     transports: dict[str, FakeDeployTransport] = {}
 
     def factory(srv: ServerConfig) -> RemoteTransport:
-        files = {
-            "/etc/named.conf": b"// old named\n",
-            "/etc/dhcpd.conf": b"# old dhcpd\n",
-        }
-        if srv.role == "primary":
-            files["/var/lib/named/master/home.arpa.zone"] = live_zone
-        tr = FakeDeployTransport(srv, files=files)
+        tr = FakeDeployTransport(
+            srv,
+            files={
+                "/etc/named.conf": b"// old named\n",
+                "/etc/dhcpd.conf": b"# old dhcpd\n",
+            },
+        )
         transports[srv.role] = tr
         return tr
 
@@ -196,28 +198,41 @@ def test_deploy_dry_run_does_not_modify_servers_and_splices_live_ddns(tmp_path: 
 
     assert report.succeeded is True
     assert report.dry_run is True
-    assert any(d.changed and "live-guest" in d.unified_diff for d in report.diffs)
     assert transports["primary"].files["/etc/named.conf"] == b"// old named\n"
-    assert any("rndc freeze home.arpa" in c for c in transports["primary"].commands)
-    assert any("rndc thaw home.arpa" in c for c in transports["primary"].commands)
+    assert not any("rndc" in c for c in transports["primary"].commands)
     assert transports["primary"].closed and transports["secondary"].closed
 
 
-def test_deploy_full_success_secondary_then_primary(tmp_path: Path) -> None:
+def test_deploy_full_success_freezes_reverse_zones_and_splices_live_ddns(tmp_path: Path) -> None:
     _build_sample(tmp_path)
+    live_zone = (
+        b"$ORIGIN home.arpa.\n$TTL 1D\n"
+        b"@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112450 3H 15M 1W 1D )\n"
+        b"  IN NS ns1.home.arpa.\n"
+        b"live-guest IN A 192.168.1.140\n"
+        b"           IN DHCID ( AABBCCDD )\n"
+    )
+    live_rev = (
+        b"$ORIGIN 1.168.192.in-addr.arpa.\n$TTL 1D\n"
+        b"@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112450 3H 15M 1W 1D )\n"
+        b"  IN NS ns1.home.arpa.\n"
+        b"140 IN PTR live-guest.home.arpa.\n"
+        b"    IN DHCID ( AABBCCDD )\n"
+    )
     order: list[str] = []
     transports: dict[str, FakeDeployTransport] = {}
 
     def factory(srv: ServerConfig) -> RemoteTransport:
         order.append(srv.role)
-        tr = FakeDeployTransport(
-            srv,
-            files={
-                "/etc/named.conf": b"// old\n",
-                "/etc/dhcpd.conf": b"# old\n",
-                "/etc/sysconfig/dhcpd": b'DHCPD_INTERFACE="eth0"\n',
-            },
-        )
+        files = {
+            "/etc/named.conf": b"// old\n",
+            "/etc/dhcpd.conf": b"# old\n",
+            "/etc/sysconfig/dhcpd": b'DHCPD_INTERFACE="eth0"\n',
+        }
+        if srv.role == "primary":
+            files["/var/lib/named/master/home.arpa.zone"] = live_zone
+            files["/var/lib/named/master/1.168.192.in-addr.arpa.zone"] = live_rev
+        tr = FakeDeployTransport(srv, files=files)
         transports[srv.role] = tr
         return tr
 
@@ -233,12 +248,53 @@ def test_deploy_full_success_secondary_then_primary(tmp_path: Path) -> None:
     assert report.rolled_back is False
     assert order == ["secondary", "primary"]
     assert all(r.validated and r.swapped and r.reloaded for r in report.servers.values())
-    assert b"Generated by Victor" in transports["primary"].files["/etc/named.conf"]
-    assert b"Generated by Victor" in transports["secondary"].files["/etc/dhcpd.conf"]
-    # Staging dir cleaned up
-    assert not any(k.startswith("/tmp/victor-stage-") for k in transports["primary"].files)
+
+    # Verify both forward and reverse DDNS zones were frozen and thawed
+    pri_cmds = transports["primary"].commands
+    assert "sudo -n rndc freeze home.arpa" in pri_cmds
+    assert "sudo -n rndc freeze 0.168.192.in-addr.arpa" in pri_cmds
+    assert "sudo -n rndc freeze 1.168.192.in-addr.arpa" in pri_cmds
+    assert "sudo -n rndc thaw 1.168.192.in-addr.arpa" in pri_cmds
+
+    # Live DDNS records preserved in both forward and reverse zones
+    assert b"live-guest" in transports["primary"].files["/var/lib/named/master/home.arpa.zone"]
+    assert (
+        b"140.1.168.192.in-addr.arpa."
+        in transports["primary"].files["/var/lib/named/master/1.168.192.in-addr.arpa.zone"]
+    )
+    # Staging cleaned up
+    assert not any(k.startswith("/tmp/victor-stage.") for k in transports["primary"].files)
     # Backup preserved
     assert "/var/backups/victor/20261124T190100Z/etc/named.conf" in transports["primary"].files
+
+
+def test_deploy_skips_unchanged_servers(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+    gen_dir = tmp_path / "generated"
+    sec_files = {
+        f"/{p.relative_to(gen_dir / 'secondary').as_posix()}": p.read_bytes()
+        for p in (gen_dir / "secondary").rglob("*")
+        if p.is_file()
+    }
+    transports: dict[str, FakeDeployTransport] = {}
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        files = (
+            dict(sec_files)
+            if srv.role == "secondary"
+            else {"/etc/named.conf": b"// old\n", "/etc/dhcpd.conf": b"# old\n"}
+        )
+        tr = FakeDeployTransport(srv, files=files)
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        _config(), base_dir=tmp_path, auto_approve=True, transport_factory=factory
+    )
+    assert report.succeeded is True
+    assert report.servers["secondary"].skipped_unchanged is True
+    assert not any("systemctl restart" in c for c in transports["secondary"].commands)
+    assert report.servers["primary"].reloaded is True
 
 
 def test_deploy_preflight_validation_failure_aborts_before_swap(tmp_path: Path) -> None:
@@ -264,20 +320,29 @@ def test_deploy_preflight_validation_failure_aborts_before_swap(tmp_path: Path) 
 
     assert transports["secondary"].files["/etc/named.conf"] == b"// original\n"
     assert transports["primary"].files["/etc/named.conf"] == b"// original\n"
-    assert any("rndc thaw home.arpa" in c for c in transports["primary"].commands)
 
 
-def test_deploy_smoke_test_failure_triggers_automatic_rollback(tmp_path: Path) -> None:
+def test_deploy_partial_swap_and_smoke_failure_rollback_with_refreeze_and_serial_bump(
+    tmp_path: Path,
+) -> None:
     _build_sample(tmp_path)
+    old_zone = (
+        b"$ORIGIN home.arpa.\n$TTL 1D\n"
+        b"@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112400 3H 15M 1W 1D )\n"
+        b"  IN NS ns1.home.arpa.\n"
+    )
     transports: dict[str, FakeDeployTransport] = {}
 
-    def factory(srv: ServerConfig) -> RemoteTransport:
+    def factory_smoke(srv: ServerConfig) -> RemoteTransport:
+        files = {
+            "/etc/named.conf": b"// original named\n",
+            "/etc/dhcpd.conf": b"# original dhcpd\n",
+        }
+        if srv.role == "primary":
+            files["/var/lib/named/master/home.arpa.zone"] = old_zone
         tr = FakeDeployTransport(
             srv,
-            files={
-                "/etc/named.conf": b"// original named\n",
-                "/etc/dhcpd.conf": b"# original dhcpd\n",
-            },
+            files=files,
             fail_smoke_dig=(srv.role == "primary"),
         )
         transports[srv.role] = tr
@@ -287,13 +352,74 @@ def test_deploy_smoke_test_failure_triggers_automatic_rollback(tmp_path: Path) -
         _config(),
         base_dir=tmp_path,
         auto_approve=True,
-        transport_factory=factory,
+        transport_factory=factory_smoke,
     )
 
     assert report.succeeded is False
     assert report.rolled_back is True
     assert report.error is not None and "smoke test failed" in report.error
-    # Both servers rolled back to original configs and newly created victor-zones.conf removed
     assert transports["primary"].files["/etc/named.conf"] == b"// original named\n"
     assert transports["secondary"].files["/etc/dhcpd.conf"] == b"# original dhcpd\n"
     assert posixpath.join("/etc/named.d", "victor-zones.conf") not in transports["primary"].files
+
+    # Verify rollback re-froze `home.arpa` before restoring and bumped SOA serial > deployed serial
+    freeze_count = sum(
+        1 for c in transports["primary"].commands if c == "sudo -n rndc freeze home.arpa"
+    )
+    thaw_count = sum(
+        1 for c in transports["primary"].commands if c == "sudo -n rndc thaw home.arpa"
+    )
+    assert freeze_count == 2
+    assert thaw_count == 2
+    restored_zone = parse_zone_file(
+        transports["primary"].files["/var/lib/named/master/home.arpa.zone"].decode("utf-8"),
+        origin="home.arpa",
+    )
+    assert restored_zone.soa is not None
+    assert restored_zone.soa.serial > 2026112401
+
+    # Also verify partial swap failure on 2nd file still rolls back the 1st swapped file!
+    partial_transports: dict[str, FakeDeployTransport] = {}
+
+    def factory_partial(srv: ServerConfig) -> RemoteTransport:
+        tr = FakeDeployTransport(
+            srv,
+            files={"/etc/named.conf": b"// orig-1\n", "/etc/dhcpd.conf": b"# orig-2\n"},
+            fail_on_swap_target="/etc/dhcpd.conf" if srv.role == "secondary" else None,
+        )
+        partial_transports[srv.role] = tr
+        return tr
+
+    partial_rep = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        auto_approve=True,
+        transport_factory=factory_partial,
+    )
+    assert partial_rep.succeeded is False
+    assert partial_rep.rolled_back is True
+    assert partial_transports["secondary"].files["/etc/named.conf"] == b"// orig-1\n"
+
+
+def test_deploy_refuses_tampered_or_missing_manifest(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+    gen_dir = tmp_path / "generated"
+
+    # Tamper generated file after build
+    dhcp_file = gen_dir / "primary" / "etc" / "dhcpd.conf"
+    dhcp_file.write_text("# tampered\n", encoding="utf-8")
+    with pytest.raises(DeployError, match="SHA-256 mismatch"):
+        deploy_workspace(_config(), base_dir=tmp_path, dry_run=True)
+
+    # Mark validation_passed=False
+    manifest_path = gen_dir / "build-manifest.json"
+    manifest = BuildManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    manifest.validation_passed = False
+    manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    with pytest.raises(DeployError, match="validation did not pass"):
+        deploy_workspace(_config(), base_dir=tmp_path, dry_run=True)
+
+    # Missing manifest
+    manifest_path.unlink()
+    with pytest.raises(DeployError, match=r"build-manifest\.json not found"):
+        deploy_workspace(_config(), base_dir=tmp_path, dry_run=True)
