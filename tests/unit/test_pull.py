@@ -263,3 +263,68 @@ def test_pull_thaw_cleanup_continues_after_ssh_exception(tmp_path: Path) -> None
     assert "rndc thaw home.arpa" in captured[0].commands
     assert any("Failed to thaw zone 'lab.home.arpa'" in w for w in snap.warnings)
     assert captured[0].closed is True
+
+
+def test_pull_handles_stat_timeout_per_file_and_per_server(tmp_path: Path) -> None:
+    # Part 1: Per-file file_exists TimeoutError warns and keeps pulling remaining files & servers.
+    class _FileStatTimeoutTransport(FakeTransport):
+        def file_exists(self, remote_path: str) -> bool:
+            if remote_path == "/etc/dhcpd.conf":
+                raise TimeoutError("sftp stat timed out")
+            return super().file_exists(remote_path)
+
+    transports_1: dict[str, FakeTransport] = {}
+
+    def factory_file_err(server: ServerConfig) -> RemoteTransport:
+        tr_cls = _FileStatTimeoutTransport if server.role == "primary" else FakeTransport
+        tr = tr_cls(
+            files={
+                "/etc/named.conf": b'options { directory "/var/lib/named"; };\n',
+                "/etc/dhcpd.conf": b"subnet 192.168.0.0 netmask 255.255.254.0 {}\n",
+            },
+            dirs={"/etc/named.d": [], "/var/lib/named": []},
+            use_sudo=False,
+        )
+        transports_1[server.role] = tr
+        return tr
+
+    manifest_1 = pull_snapshots(
+        _sample_config(), base_dir=tmp_path, transport_factory=factory_file_err
+    )
+    assert manifest_1.servers["primary"].error is None
+    assert any(
+        "Could not read /etc/dhcpd.conf" in w for w in manifest_1.servers["primary"].warnings
+    )
+    assert any(f.remote_path == "/etc/named.conf" for f in manifest_1.servers["primary"].files)
+    assert len(manifest_1.servers["secondary"].files) == 2
+    assert (tmp_path / "snapshots" / manifest_1.snapshot_id / "manifest.json").is_file()
+
+    # Part 2: Server-level stat/listing failure on primary still pulls secondary cleanly (V1/V3).
+    class _ServerListTimeoutTransport(FakeTransport):
+        def list_files_recursive(self, remote_dir: str) -> list[str]:
+            raise TimeoutError(f"timed out listing {remote_dir}")
+
+    sub_dir = tmp_path / "per_server"
+
+    def factory_srv_err(server: ServerConfig) -> RemoteTransport:
+        if server.role == "primary":
+            return _ServerListTimeoutTransport(files={}, dirs={}, use_sudo=False)
+        return FakeTransport(
+            files={"/etc/named.conf": b"// sec named\n"},
+            dirs={"/etc/named.d": [], "/var/lib/named": []},
+            use_sudo=False,
+        )
+
+    manifest_2 = pull_snapshots(
+        _sample_config(), base_dir=sub_dir, transport_factory=factory_srv_err
+    )
+    assert manifest_2.servers["primary"].error is not None
+    assert any(
+        "Pull failed for server 'primary'" in w for w in manifest_2.servers["primary"].warnings
+    )
+    assert manifest_2.servers["secondary"].error is None
+    assert any(f.remote_path == "/etc/named.conf" for f in manifest_2.servers["secondary"].files)
+    assert (sub_dir / "snapshots" / manifest_2.snapshot_id / "manifest.json").is_file()
+    assert (sub_dir / "snapshots" / "LATEST").read_text(encoding="utf-8").strip() == (
+        manifest_2.snapshot_id
+    )

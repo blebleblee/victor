@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import posixpath
 import re
@@ -42,6 +43,7 @@ class ServerSnapshot(BaseModel):
     server_name: str
     role: str
     host: str
+    error: str | None = None
     frozen_zones: list[str] = Field(default_factory=list)
     files: list[PulledFile] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -109,7 +111,11 @@ def _write_diagnostic(
     dest.write_text(content, encoding="utf-8")
 
 
-def _collect_remote_targets(transport: RemoteTransport, server: ServerConfig) -> list[str]:
+def _collect_remote_targets(
+    transport: RemoteTransport,
+    server: ServerConfig,
+    warnings: list[str],
+) -> list[str]:
     paths = server.paths
     candidates: list[str] = [
         paths.named_conf,
@@ -117,13 +123,14 @@ def _collect_remote_targets(transport: RemoteTransport, server: ServerConfig) ->
         paths.dhcpd_sysconfig,
     ]
 
-    if transport.file_exists(paths.dhcpd_leases):
-        candidates.append(paths.dhcpd_leases)
-    else:
-        # SLES 15 chrooted dhcpd often places leases under /var/lib/dhcp/var/lib/dhcp/db/
-        chroot_leases = "/var/lib/dhcp" + paths.dhcpd_leases
-        if transport.file_exists(chroot_leases):
-            candidates.append(chroot_leases)
+    # SLES 15 chrooted dhcpd often places leases under /var/lib/dhcp/var/lib/dhcp/db/
+    for lease_path in (paths.dhcpd_leases, "/var/lib/dhcp" + paths.dhcpd_leases):
+        try:
+            if transport.file_exists(lease_path):
+                candidates.append(lease_path)
+                break
+        except (OSError, paramiko.SSHException) as exc:
+            warnings.append(f"Could not check leases file {lease_path}: {exc}")
 
     for directory in (paths.named_include_dir, paths.named_data_dir):
         candidates.extend(transport.list_files_recursive(directory))
@@ -166,13 +173,13 @@ def _pull_single_server(
                 snapshot.warnings.append(f"Failed to freeze zone '{zone}': {detail}")
         snapshot.frozen_zones = list(frozen_zones)
 
-        for remote_path in _collect_remote_targets(transport, server):
-            if not transport.file_exists(remote_path):
-                snapshot.warnings.append(f"Missing remote file: {remote_path}")
-                continue
+        for remote_path in _collect_remote_targets(transport, server, snapshot.warnings):
             try:
+                if not transport.file_exists(remote_path):
+                    snapshot.warnings.append(f"Missing remote file: {remote_path}")
+                    continue
                 data = transport.read_bytes(remote_path)
-            except OSError as exc:
+            except (OSError, paramiko.SSHException) as exc:
                 snapshot.warnings.append(f"Could not read {remote_path}: {exc}")
                 continue
             data, secret_count = _redact_inline_secrets(remote_path, data)
@@ -287,8 +294,9 @@ def pull_snapshots(
     )
 
     for server_name, server_cfg in targets.items():
-        transport = factory(server_cfg)
+        transport: RemoteTransport | None = None
         try:
+            transport = factory(server_cfg)
             snap = _pull_single_server(
                 server_name=server_name,
                 server=server_cfg,
@@ -298,12 +306,23 @@ def pull_snapshots(
                 transport=transport,
             )
             manifest.servers[server_name] = snap
+        except (OSError, paramiko.SSHException) as exc:
+            manifest.servers[server_name] = ServerSnapshot(
+                server_name=server_name,
+                role=server_cfg.role,
+                host=server_cfg.host,
+                error=str(exc),
+                warnings=[f"Pull failed for server '{server_name}': {exc}"],
+            )
         finally:
-            transport.close()
+            if transport is not None:
+                with contextlib.suppress(OSError, paramiko.SSHException):
+                    transport.close()
 
     (snapshot_root / "manifest.json").write_text(
         manifest.model_dump_json(indent=2) + "\n",
         encoding="utf-8",
     )
-    (snapshots_base / "LATEST").write_text(f"{timestamp}\n", encoding="utf-8")
+    if any(snap.error is None for snap in manifest.servers.values()):
+        (snapshots_base / "LATEST").write_text(f"{timestamp}\n", encoding="utf-8")
     return manifest

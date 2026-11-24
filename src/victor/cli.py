@@ -294,6 +294,10 @@ def pull(
         for warn in snap.warnings:
             console.print(f"[yellow][{name}] {warn}[/yellow]")
 
+    if manifest.servers and all(snap.error is not None for snap in manifest.servers.values()):
+        console.print("[red]Pull failed for all target servers.[/red]")
+        raise typer.Exit(code=1)
+
     if commit:
         snap_dir = cfg_path.parent / cfg.workspace.snapshots_dir
         try:

@@ -168,6 +168,18 @@ class ParamikoTransport:
         stderr = stderr_bytes.decode("utf-8", errors="replace")
         return CommandResult(command=full_cmd, returncode=returncode, stdout=stdout, stderr=stderr)
 
+    def _sudo_path_check(self, flag: str, remote_path: str) -> bool:
+        """Run `test -e`/`test -d` under sudo with explicit Y/N markers to distinguish refusal."""
+        quoted = shlex.quote(remote_path)
+        res = self.run(f"test {flag} {quoted} && echo Y || echo N", sudo=True)
+        marker = res.stdout.strip()
+        if res.returncode == 0 and marker == "Y":
+            return True
+        if res.returncode == 0 and marker == "N":
+            return False
+        detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+        raise OSError(f"sudo test {flag} failed for {remote_path}: {detail}")
+
     def file_exists(self, remote_path: str) -> bool:
         """Return True if the remote path exists (falling back to sudo test when needed)."""
         try:
@@ -177,7 +189,7 @@ class ParamikoTransport:
             if _is_not_found_error(exc):
                 return False
             if _is_permission_error(exc) and self._server.use_sudo:
-                return self.run(f"test -e {shlex.quote(remote_path)}", sudo=True).returncode == 0
+                return self._sudo_path_check("-e", remote_path)
             raise
 
     def is_dir(self, remote_path: str) -> bool:
@@ -189,7 +201,7 @@ class ParamikoTransport:
             if _is_not_found_error(exc):
                 return False
             if _is_permission_error(exc) and self._server.use_sudo:
-                return self.run(f"test -d {shlex.quote(remote_path)}", sudo=True).returncode == 0
+                return self._sudo_path_check("-d", remote_path)
             raise
 
     def read_bytes(self, remote_path: str) -> bytes:
@@ -237,11 +249,14 @@ class ParamikoTransport:
                     collected.append(child)
             return sorted(collected)
         except OSError as exc:
+            if _is_not_found_error(exc):
+                return []
             if _is_permission_error(exc) and self._server.use_sudo:
                 res = self.run(f"find {shlex.quote(remote_dir)} -type f", sudo=True)
-                if res.returncode == 0:
-                    return sorted(line.strip() for line in res.stdout.splitlines() if line.strip())
-            return []
+                if res.returncode != 0:
+                    raise OSError(res.stderr.strip() or f"Failed to list {remote_dir}") from exc
+                return sorted(line.strip() for line in res.stdout.splitlines() if line.strip())
+            raise
 
     def close(self) -> None:
         """Close SFTP and SSH sessions."""

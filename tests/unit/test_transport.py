@@ -91,10 +91,8 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
         ) -> tuple[None, _FakeStream, _FakeStream]:
             executed_cmds.append(cmd)
             timeouts_seen.append(timeout)
-            if cmd.startswith("sudo -n test -e "):
-                return None, _FakeStream(b"", 0), _FakeStream(b"")
-            if cmd.startswith("sudo -n test -d "):
-                return None, _FakeStream(b"", 0), _FakeStream(b"")
+            if "test -e " in cmd or "test -d " in cmd:
+                return None, _FakeStream(b"Y\n", 0), _FakeStream(b"")
             if cmd.startswith("sudo -n base64 "):
                 encoded = base64.b64encode(b"secret-named-conf")
                 return None, _FakeStream(encoded, 0), _FakeStream(b"")
@@ -180,5 +178,109 @@ def test_file_exists_and_is_dir_only_treat_enoent_as_missing(
             tr.file_exists("/etc/named.conf")
         with pytest.raises(OSError):
             tr.is_dir("/etc/named.d")
+
+    tr.close()
+
+
+def test_sudo_path_check_distinguishes_missing_from_refusal_and_list_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    cmd_reply: tuple[int, bytes, bytes] = (0, b"N\n", b"")
+    listdir_mode: str = "enoent"
+
+    class _FakeChannel:
+        def settimeout(self, timeout: float | None) -> None:
+            pass
+
+        def recv_exit_status(self) -> int:
+            return cmd_reply[0]
+
+        def close(self) -> None:
+            pass
+
+    class _FakeStream:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self.channel = _FakeChannel()
+
+        def read(self) -> bytes:
+            return self._payload
+
+    class _FakeSftp:
+        def get_channel(self) -> _FakeChannel:
+            return _FakeChannel()
+
+        def stat(self, path: str) -> Any:
+            if path == "/etc/named.d" and listdir_mode != "dir_enoent":
+                return SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o750)
+            raise PermissionError("EACCES")
+
+        def listdir_attr(self, path: str) -> list[Any]:
+            if listdir_mode == "enoent":
+                raise FileNotFoundError(errno.ENOENT, "missing")
+            if listdir_mode == "timeout":
+                raise TimeoutError("sftp list timed out")
+            if listdir_mode == "perm":
+                raise PermissionError("EACCES")
+            return []
+
+        def close(self) -> None:
+            pass
+
+    class _FakeSSHClient:
+        def load_system_host_keys(self) -> None:
+            pass
+
+        def load_host_keys(self, filename: str) -> None:
+            pass
+
+        def set_missing_host_key_policy(self, policy: paramiko.MissingHostKeyPolicy) -> None:
+            pass
+
+        def connect(self, **kwargs: Any) -> None:
+            pass
+
+        def open_sftp(self) -> _FakeSftp:
+            return _FakeSftp()
+
+        def exec_command(
+            self, cmd: str, timeout: float | None = None
+        ) -> tuple[None, _FakeStream, _FakeStream]:
+            return None, _FakeStream(cmd_reply[1]), _FakeStream(cmd_reply[2])
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", _FakeSSHClient)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    tr = ParamikoTransport(ServerConfig(role="primary", host="192.168.0.2", use_sudo=True))
+
+    # Explicit N from sudo test -e returns False (V2)
+    cmd_reply = (0, b"N\n", b"")
+    assert tr.file_exists("/etc/nonexistent") is False
+
+    # Sudo refusal (exit 1, no marker) raises OSError instead of looking missing (V2)
+    cmd_reply = (1, b"", b"sudo: a password is required")
+    with pytest.raises(OSError, match="sudo test -e failed"):
+        tr.file_exists("/etc/named.conf")
+    with pytest.raises(OSError, match="sudo test -d failed"):
+        tr.is_dir("/root/named.d")
+
+    # list_files_recursive: ENOENT -> []; timeout or failed sudo find -> raises OSError (V3)
+    listdir_mode = "enoent"
+    assert tr.list_files_recursive("/etc/named.d") == []
+
+    listdir_mode = "timeout"
+    with pytest.raises(TimeoutError):
+        tr.list_files_recursive("/etc/named.d")
+
+    listdir_mode = "perm"
+    cmd_reply = (1, b"", b"find: permission denied")
+    with pytest.raises(OSError, match="permission denied"):
+        tr.list_files_recursive("/etc/named.d")
 
     tr.close()
