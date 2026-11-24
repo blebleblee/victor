@@ -1,0 +1,27 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Environment & local secrets (never commit real keys or host credentials)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*tsig*
+!docs/**
+victor.local.yaml
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
