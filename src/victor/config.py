@@ -175,6 +175,13 @@ network:
   ddns_zones:
     - example.home
     - lab.example.home
+  # Optional routed/hypervisor zones hosted on primary and secondary:
+  # extra_zones:
+  #   - domain: vmhost.lab.example.home
+  #     subnets:
+  #       - 192.168.50.0/24
+  #     ddns_enabled: false
+  #     delegated_from: lab.example.home
 
 servers:
   primary:

@@ -104,3 +104,40 @@ sudo systemctl restart dhcpd.service
   ```bash
   victor discover --keep-active
   ```
+
+---
+
+## 7. DNSSEC (`dnssec-policy` / `inline-signing`) & Key Recovery
+
+Victor intentionally keeps Git zone files unsigned and excludes `.private`, `.state`, `.jbk`, `.signed`, and `*.key` files from snapshots. Live BIND9 manages signing automatically via `dnssec-policy` and `inline-signing yes;` on the primary server (`AXFR` replicates signed zones to the secondary).
+
+- **Create/refresh an off-Git backup of live signing & TSIG keys:**
+  ```bash
+  victor backup-keys
+  ```
+- **Verify key presence and live `DNSKEY` responses:**
+  ```bash
+  victor audit --live
+  ```
+- **Restore missing keys from an off-Git backup or deploy backup (`/var/backups/victor/<deploy_id>/keys/`):**
+  ```bash
+  sudo cp -p /path/to/backup/var/lib/named/K* /var/lib/named/
+  sudo chown named:named /var/lib/named/K*
+  sudo chmod 600 /var/lib/named/K*.private
+  sudo rndc loadkeys <zone>
+  sudo rndc sign <zone>
+  ```
+
+---
+
+## 8. Delegated Hypervisor & Routed VM Zones (`extra_zones`)
+
+When hosting dedicated subzones for hypervisor VM networks (e.g., `vmhost.lab.example.home` over `192.168.50.0/24`), Victor generates:
+- Primary & secondary zone declarations in `/etc/named.d/victor-zones.conf`
+- Dedicated `/24` reverse PTR zones (e.g., `50.168.192.in-addr.arpa`)
+- Automatic `NS` delegation records in the matching parent zone (`lab.example.home` or `example.home`)
+
+If VMs resolve locally on the hypervisor LAN but fail elsewhere on the network:
+1. Confirm the parent zone file contains `vmhost.<parent>. IN NS ns1.<main>.` and `named` reloaded cleanly.
+2. Verify `options { allow-query { ... }; allow-recursion { ... }; };` in `named.conf` includes the routed VM subnet (`extra_zones[].subnets`).
+3. Confirm your router has the static route to the VM subnet on the hypervisor host.

@@ -54,8 +54,9 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 | :--- | :--- |
 | `victor doctor` | Check local dependencies (`git`, `ssh`, `docker`, `nmap`) and optional SSH connectivity (`--config`) |
 | `victor init` | Initialize a Victor workspace (`victor.yaml`, `.gitignore`, `inventory/`, `snapshots/`, `generated/`) |
-| `victor pull` | Pull configs, leases, and ARP state from primary & secondary over SSH (with `rndc freeze/thaw` snapshot safety) |
-| `victor audit` | Audit pulled/generated service configs (BIND, AdGuard forwarder, DHCP failover) and inventory constraints |
+| `victor pull` | Pull configs, leases, and ARP state from primary & secondary over SSH (with `rndc freeze/thaw`, `dhcpd.conf` `include` support, key/DNSSEC exclusions, and secret redaction) |
+| `victor backup-keys` | Back up DNSSEC `K*.private`/`.key`/`.state`, `dsset-*`, TSIG, and `rndc.key` files outside Git (`0700`/`0600`) |
+| `victor audit` | Audit pulled/generated service configs (BIND, `dnssec-policy`/`inline-signing`, AdGuard forwarder, DHCP failover, `extra_zones`) and inventory constraints |
 | `victor import` | Bootstrap/update `inventory/*.yaml` from the latest pulled configs |
 | `victor discover` | Reconcile `dhcpd.leases` + ARP + optional active scan against inventory (`pending` / `active` / `offline`) |
 | `victor host ...` | List, add, assign room/IP, promote from `pending`, or retire hosts |
@@ -74,4 +75,5 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 5. **Slice 4 (Done):** `victor discover` multi-source reconciliation (`leases` + `ip neigh` + optional scan).
 6. **Slice 5 (Done):** Jinja2 config generators (`victor build`) + Dockerized `bind9` / `isc-dhcp-server` integration tests.
 7. **Slice 6 (Done):** `victor deploy` atomic SSH upload, `rndc freeze/thaw`, smoke tests, and automatic rollback.
-8. **Slice 7 (Done):** Hardening, GitHub release packaging, user guide, and troubleshooting runbook.
+8. **Slice 7 (Done):** Hardening, Gitea SLES 15 RPM/release packaging, user guide, and troubleshooting runbook.
+9. **Slices A–C (Done):** `dhcpd.conf` `include` & FQDN zone import, BIND9 `dnssec-policy`/`inline-signing` support + `victor backup-keys`, and separate `lab` / hypervisor `extra_zones` with routed subnets, parent `NS` delegations, and multi-zone `/24` PTR generation.

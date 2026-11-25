@@ -2,19 +2,20 @@
 
 > *"I'm Victor. I fix messy DNS & DHCP."*
 
-A DevOps-first CLI tool for managing a dual-server homelab running **BIND9 (`named`)** + **ISC DHCP (`dhcpd`)** with **AdGuard Home** upstream forwarding across a shared `/23` LAN (main zone + `lab` subzone + reverse `/24` PTR zones).
+A DevOps-first CLI tool for managing a dual-server homelab running **BIND9 (`named`)** + **ISC DHCP (`dhcpd`)** with **AdGuard Home** upstream forwarding across a shared `/23` LAN plus routed hypervisor subnets (main zone, `lab` subzone, `extra_zones`, reverse `/24` PTR zones, and BIND9 `dnssec-policy` / `inline-signing`).
 
 ## Capabilities
 
 - **`victor doctor`**: Check local dependencies (`git`, `ssh`, `docker`, `nmap`) and test SSH connectivity (`--config`, strict `known_hosts` by default unless `strict_host_key_checking: false`).
 - **`victor init`**: Initialize a GitOps workspace (`victor.yaml`, `.gitignore`, `victor.example.yaml`, `snapshots/`, `inventory/`, `generated/`).
-- **`victor pull`**: Pull live `named` and `dhcpd` configs, leases, and `ip neigh` tables cleanly (`rndc freeze/thaw` safe, key files skipped, inline secrets scrubbed).
-- **`victor audit`**: Validate BIND9/AdGuard wiring, zone files, DHCP failover parity, reservation parity, inventory drift, and optional `--live` server checks.
+- **`victor pull`**: Pull live `named` and `dhcpd` configs (following `dhcpd.conf` `include` files), leases, and `ip neigh` tables cleanly (`rndc freeze/thaw` safe, key/DNSSEC `.private`/`.state`/`.jbk`/`.signed` files skipped, inline secrets scrubbed).
+- **`victor backup-keys`**: Back up DNSSEC keys (`K*.private`, `K*.key`, `K*.state`, `dsset-*`), TSIG keys, and `/etc/rndc.key` safely outside Git (`chmod 0700`/`0600`).
+- **`victor audit`**: Validate BIND9/AdGuard wiring, `dnssec-policy`/`inline-signing`, zone files, `extra_zones`, DHCP failover parity, reservation parity, inventory drift, and optional `--live` server checks (`dig DNSKEY`, private keys, SOA sync).
 - **`victor import`**: Bootstrap or `--merge` pulled configs into schema-validated `inventory/*.yaml` (`network.yaml`, `rooms.yaml`, `hosts.yaml`).
-- **`victor room` / `victor host`**: Soft per-room `/23` IP block allocator, overlap detection, overflow warnings, and safe host lifecycle (`pending` -> `active` -> `offline` -> `retired`).
+- **`victor room` / `victor host`**: Soft per-room `/23` IP block allocator, overlap detection, overflow warnings, routed VM host placement in `extra_zones`, and safe host lifecycle (`pending` -> `active` -> `offline` -> `retired`).
 - **`victor discover`**: Reconcile `dhcpd.leases`, `ip neigh`, and optional `nmap -sn` scans without ever auto-deleting offline hosts.
-- **`victor build`**: Render deterministic primary & secondary BIND9 and ISC DHCP configs with DDNS `DHCID` preservation and local/Docker validation.
-- **`victor deploy`**: Unified diff preview (`--dry-run`), timestamped backups, staged remote validation, `rndc freeze/thaw`, service reload (`--force-reload`, `--allow-unvalidated`), `dig` smoke checks, and automatic rollback on failure.
+- **`victor build`**: Render deterministic primary & secondary BIND9 (including `dnssec-policy`, auto parent `NS` delegations, multi-zone `/24` PTRs) and ISC DHCP configs with DDNS `DHCID` preservation and local/Docker validation.
+- **`victor deploy`**: Unified diff preview (`--dry-run`), timestamped backups (including primary on-host `/keys/` backup), staged remote validation, `rndc freeze/thaw`, service reload (`--force-reload`, `--allow-unvalidated`), `dig` smoke checks across all managed zones, and automatic rollback on failure.
 
 ## Quickstart
 
