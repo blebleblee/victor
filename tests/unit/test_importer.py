@@ -585,3 +585,63 @@ $INCLUDE "Khome.arpa.+013+12345.key"
     err_msg = str(exc_info.value)
     assert "legacy_dnskey" in err_msg and "dnssec-policy" in err_msg
     assert "Re-run `victor pull`" not in err_msg
+
+
+def test_import_and_build_isc_subnet_level_range_without_pool_block(tmp_path: Path) -> None:
+    from victor.build import build_configs
+
+    snap_id = "20261125T142000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named" / "master").mkdir(parents=True)
+
+    (files / "etc" / "named.conf").write_text(
+        """options { directory "/var/lib/named"; };
+zone "home.arpa" { type master; file "master/home.arpa.zone"; };
+zone "lab.home.arpa" { type master; file "master/lab.home.arpa.zone"; };
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. hostmaster.home.arpa. ( 2026112501 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+ns1 IN A 192.168.0.2
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "lab.home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. hostmaster.home.arpa. ( 2026112501 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+""",
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.conf").write_text(
+        """subnet 192.168.0.0 netmask 255.255.254.0 {
+    range 192.168.1.100 192.168.1.200;
+    option routers 192.168.0.1;
+}
+host nas {
+    hardware ethernet aa:bb:cc:dd:ee:10;
+    fixed-address 192.168.0.10;
+}
+""",
+        encoding="utf-8",
+    )
+
+    cfg = _config()
+    import_snapshot_to_inventory(cfg, base_dir=tmp_path)
+    inv = load_inventory(tmp_path / "inventory")
+    assert len(inv.network.dhcp.dynamic_pools) == 1
+    assert str(inv.network.dhcp.dynamic_pools[0].start) == "192.168.1.100"
+    assert str(inv.network.dhcp.dynamic_pools[0].end) == "192.168.1.200"
+
+    build_configs(cfg, base_dir=tmp_path, validate=False)
+    built_dhcpd = (tmp_path / "generated" / "primary" / "etc" / "dhcpd.conf").read_text(
+        encoding="utf-8"
+    )
+    assert "range 192.168.1.100 192.168.1.200;" in built_dhcpd

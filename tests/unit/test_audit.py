@@ -619,15 +619,12 @@ def test_build_then_audit_poolless_reservation_only_passes_failover_check(tmp_pa
     assert by_pair[("cluster", "dhcp.failover.configured")].severity == "pass"
     assert not any(f.category == "dhcp" and f.severity == "fail" for f in report.findings)
 
-    # Dynamic pools without failover still fail audit.
-    _write_snapshot_file(
-        snaps / snap_id,
-        "primary",
-        "/etc/dhcpd.conf",
-        "subnet 192.168.0.0 netmask 255.255.254.0 {\n"
-        "    pool { range 192.168.1.10 192.168.1.20; }\n"
-        "}\n",
+    # Dynamic pools without failover still fail audit (both explicit pool and bare subnet range).
+    bare_range_dhcpd = (
+        "subnet 192.168.0.0 netmask 255.255.254.0 {\n    range 192.168.1.10 192.168.1.20;\n}\n"
     )
+    _write_snapshot_file(snaps / snap_id, "primary", "/etc/dhcpd.conf", bare_range_dhcpd)
+    _write_snapshot_file(snaps / snap_id, "secondary", "/etc/dhcpd.conf", bare_range_dhcpd)
     pool_report = audit_workspace(cfg, base_dir=tmp_path)
     pool_ids = {f.check_id: f for f in pool_report.findings}
     assert pool_ids["dhcp.failover.configured"].severity == "fail"

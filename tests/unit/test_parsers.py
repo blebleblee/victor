@@ -273,6 +273,18 @@ def test_parse_dhcpd_nested_conditionals_do_not_hang() -> None:
     assert parsed.hosts[0].fixed_addresses == ["192.168.0.44"]
     assert parsed.zones[0].key == "dhcp-key"
 
+    # ISC example style: bare `range` directly inside `subnet { ... }` (without `pool { ... }`).
+    bare_range_cfg = parse_dhcpd_conf(
+        """
+        subnet 192.168.0.0 netmask 255.255.254.0 {
+            range 192.168.1.100 192.168.1.200;
+            option routers 192.168.0.1;
+        }
+        """
+    )
+    assert bare_range_cfg.subnets[0].pools[0].failover_peer is None
+    assert bare_range_cfg.subnets[0].pools[0].ranges == [("192.168.1.100", "192.168.1.200")]
+
     leases = parse_dhcpd_leases(
         """
         lease 192.168.1.15 {

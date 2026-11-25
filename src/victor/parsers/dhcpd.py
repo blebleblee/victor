@@ -304,6 +304,21 @@ def _parse_host_block(name: str, inner: list[_Token], source_file: str) -> DhcpH
     return host
 
 
+def _parse_range_pair(words: list[str]) -> tuple[str, str] | None:
+    """Parse a DHCP `range [dynamic-bootp] <start> [<end>]` statement into `(start, end)`."""
+    if len(words) < 2:
+        return None
+    if words[1].lower() == "dynamic-bootp":
+        if len(words) >= 4:
+            return (words[2], words[3])
+        if len(words) >= 3:
+            return (words[2], words[2])
+        return None
+    if len(words) >= 3:
+        return (words[1], words[2])
+    return (words[1], words[1])
+
+
 def _parse_pool_block(inner: list[_Token]) -> DhcpPool:
     pool = DhcpPool()
     i = 0
@@ -316,13 +331,10 @@ def _parse_pool_block(inner: list[_Token]) -> DhcpPool:
         head = words[0].lower()
         if head == "failover" and len(words) >= 3 and words[1].lower() == "peer":
             pool.failover_peer = words[2]
-        elif head == "range" and len(words) >= 2:
-            if words[1].lower() == "dynamic-bootp" and len(words) >= 4:
-                pool.ranges.append((words[2], words[3]))
-            elif len(words) >= 3:
-                pool.ranges.append((words[1], words[2]))
-            else:
-                pool.ranges.append((words[1], words[1]))
+        elif head == "range":
+            parsed_range = _parse_range_pair(words)
+            if parsed_range is not None:
+                pool.ranges.append(parsed_range)
     return pool
 
 
@@ -496,6 +508,14 @@ def parse_dhcpd_conf(
                 config.ddns_updates = words[1].lower()
             elif head == "authoritative":
                 config.authoritative = True
+            elif head == "range" and active_subnet is not None:
+                parsed_range = _parse_range_pair(words)
+                if parsed_range is not None:
+                    # ISC allows bare `range` directly inside `subnet { ... }`.
+                    if active_subnet.pools and active_subnet.pools[-1].failover_peer is None:
+                        active_subnet.pools[-1].ranges.append(parsed_range)
+                    else:
+                        active_subnet.pools.append(DhcpPool(ranges=[parsed_range]))
             elif head == "option" and len(words) >= 3:
                 opt = words[1].lower()
                 if opt == "domain-name":
