@@ -42,13 +42,15 @@ jobs:
           uv run --no-project --with dist/*.whl victor version
 
       - name: Build self-contained tarball and RPM inside SLES 15.6 container
+        env:
+          SLES_BUILDER_IMAGE: ${{ vars.SLES_BUILDER_IMAGE || 'registry.suse.com/bci/bci-base:15.6' }}
         run: |
           set -eu
           VERSION="${GITHUB_REF_NAME#v}"
           RPM_RELEASE="${GITHUB_RUN_NUMBER:-1}"
           mkdir -p release-assets upload
           chmod +x packaging/build-sles-bundle.sh
-          CID=$(docker create registry.suse.com/bci/bci-base:15.6 /bin/sh /work/packaging/build-sles-bundle.sh "$VERSION" "$RPM_RELEASE")
+          CID=$(docker create "$SLES_BUILDER_IMAGE" /bin/sh /work/packaging/build-sles-bundle.sh "$VERSION" "$RPM_RELEASE")
           trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
           docker cp . "$CID":/work
           docker start -a "$CID"

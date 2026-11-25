@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import contextlib
 import errno
 import os
 import posixpath
 import shlex
 import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import paramiko
 
@@ -138,10 +140,55 @@ class ParamikoTransport:
             allow_agent=True,
             look_for_keys=True,
         )
-        self._sftp = self._client.open_sftp()
-        sftp_chan = self._sftp.get_channel()
+        self._sftp: paramiko.SFTPClient | None = self._open_sftp()
+
+    def _open_sftp(self) -> paramiko.SFTPClient:
+        sftp = self._client.open_sftp()
+        sftp_chan = sftp.get_channel()
         if sftp_chan is not None:
             sftp_chan.settimeout(self._command_timeout)
+        return sftp
+
+    def _invalidate_sftp(self) -> None:
+        if self._sftp is not None:
+            with contextlib.suppress(OSError, paramiko.SSHException):
+                self._sftp.close()
+            self._sftp = None
+
+    def _ensure_sftp(self) -> paramiko.SFTPClient:
+        if self._sftp is not None:
+            chan = self._sftp.get_channel()
+            if chan is None or not bool(getattr(chan, "closed", False)):
+                return self._sftp
+            self._invalidate_sftp()
+        self._sftp = self._open_sftp()
+        return self._sftp
+
+    def _wait_exit_status(
+        self,
+        pool: concurrent.futures.ThreadPoolExecutor,
+        channel: Any,
+        command: str,
+    ) -> int:
+        ready_fn = getattr(channel, "exit_status_ready", None)
+        if callable(ready_fn):
+            deadline = time.monotonic() + self._command_timeout
+            while not ready_fn():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for exit status after {self._command_timeout:.1f}s: "
+                        f"{command}"
+                    )
+                time.sleep(min(0.05, remaining))
+            return int(channel.recv_exit_status())
+        try:
+            exit_fut = pool.submit(channel.recv_exit_status)
+            return int(exit_fut.result(timeout=self._command_timeout))
+        except concurrent.futures.TimeoutError as exc:
+            raise TimeoutError(
+                f"Timed out waiting for exit status after {self._command_timeout:.1f}s: {command}"
+            ) from exc
 
     def run(self, command: str, *, sudo: bool = False) -> CommandResult:
         """Execute a command over SSH, draining streams with an inactivity timeout."""
@@ -156,7 +203,7 @@ class ParamikoTransport:
             err_fut = pool.submit(stderr_stream.read)
             stdout_bytes = out_fut.result()
             stderr_bytes = err_fut.result()
-            returncode = stdout_stream.channel.recv_exit_status()
+            returncode = self._wait_exit_status(pool, stdout_stream.channel, full_cmd)
         except BaseException:
             close_fn = getattr(stdout_stream.channel, "close", None)
             if callable(close_fn):
@@ -183,31 +230,39 @@ class ParamikoTransport:
     def file_exists(self, remote_path: str) -> bool:
         """Return True if the remote path exists (falling back to sudo test when needed)."""
         try:
-            self._sftp.stat(remote_path)
+            self._ensure_sftp().stat(remote_path)
             return True
         except OSError as exc:
             if _is_not_found_error(exc):
                 return False
             if _is_permission_error(exc) and self._server.use_sudo:
                 return self._sudo_path_check("-e", remote_path)
+            self._invalidate_sftp()
+            raise
+        except paramiko.SSHException:
+            self._invalidate_sftp()
             raise
 
     def is_dir(self, remote_path: str) -> bool:
         """Return True if remote_path is a directory."""
         try:
-            attrs = self._sftp.stat(remote_path)
+            attrs = self._ensure_sftp().stat(remote_path)
             return attrs.st_mode is not None and stat.S_ISDIR(attrs.st_mode)
         except OSError as exc:
             if _is_not_found_error(exc):
                 return False
             if _is_permission_error(exc) and self._server.use_sudo:
                 return self._sudo_path_check("-d", remote_path)
+            self._invalidate_sftp()
+            raise
+        except paramiko.SSHException:
+            self._invalidate_sftp()
             raise
 
     def read_bytes(self, remote_path: str) -> bytes:
         """Download and return raw bytes, falling back to sudo base64 on root-only files."""
         try:
-            with self._sftp.open(remote_path, "rb") as remote_file:
+            with self._ensure_sftp().open(remote_path, "rb") as remote_file:
                 return bytes(remote_file.read())
         except OSError as exc:
             if _is_permission_error(exc) and self._server.use_sudo:
@@ -215,6 +270,11 @@ class ParamikoTransport:
                 if res.returncode != 0:
                     raise OSError(res.stderr.strip() or f"Failed to read {remote_path}") from exc
                 return base64.b64decode("".join(res.stdout.split()))
+            if not _is_not_found_error(exc):
+                self._invalidate_sftp()
+            raise
+        except paramiko.SSHException:
+            self._invalidate_sftp()
             raise
 
     def _mkdir_p(self, remote_dir: str) -> None:
@@ -223,15 +283,19 @@ class ParamikoTransport:
         for part in parts:
             current = posixpath.join(current, part) if current else part
             if not self.is_dir(current):
-                self._sftp.mkdir(current)
+                self._ensure_sftp().mkdir(current)
 
     def write_bytes(self, remote_path: str, data: bytes) -> None:
         """Upload raw bytes to a remote file, creating parent directories first."""
-        parent = posixpath.dirname(remote_path)
-        if parent:
-            self._mkdir_p(parent)
-        with self._sftp.open(remote_path, "wb") as remote_file:
-            remote_file.write(data)
+        try:
+            parent = posixpath.dirname(remote_path)
+            if parent:
+                self._mkdir_p(parent)
+            with self._ensure_sftp().open(remote_path, "wb") as remote_file:
+                remote_file.write(data)
+        except (OSError, paramiko.SSHException):
+            self._invalidate_sftp()
+            raise
 
     def list_files_recursive(self, remote_dir: str) -> list[str]:
         """Recursively list regular files under remote_dir (with sudo fallback)."""
@@ -240,7 +304,7 @@ class ParamikoTransport:
 
         try:
             collected: list[str] = []
-            for entry in self._sftp.listdir_attr(remote_dir):
+            for entry in self._ensure_sftp().listdir_attr(remote_dir):
                 child = posixpath.join(remote_dir, entry.filename)
                 mode = entry.st_mode or 0
                 if stat.S_ISDIR(mode):
@@ -256,9 +320,13 @@ class ParamikoTransport:
                 if res.returncode != 0:
                     raise OSError(res.stderr.strip() or f"Failed to list {remote_dir}") from exc
                 return sorted(line.strip() for line in res.stdout.splitlines() if line.strip())
+            self._invalidate_sftp()
+            raise
+        except paramiko.SSHException:
+            self._invalidate_sftp()
             raise
 
     def close(self) -> None:
         """Close SFTP and SSH sessions."""
-        self._sftp.close()
+        self._invalidate_sftp()
         self._client.close()

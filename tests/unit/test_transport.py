@@ -284,3 +284,104 @@ def test_sudo_path_check_distinguishes_missing_from_refusal_and_list_errors(
         tr.list_files_recursive("/etc/named.d")
 
     tr.close()
+
+
+def test_sftp_reopens_after_timeout_and_exit_status_respects_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    sftp_opens = 0
+    channel_closed_events: list[str] = []
+
+    class _FakeSftpChannel:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+
+        def settimeout(self, timeout: float | None) -> None:
+            pass
+
+    class _FakeSftpSession:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.chan = _FakeSftpChannel(idx)
+
+        def get_channel(self) -> _FakeSftpChannel:
+            return self.chan
+
+        def stat(self, path: str) -> Any:
+            if self.idx == 1:
+                raise TimeoutError("sftp timeout on first session")
+            return SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o644)
+
+        def close(self) -> None:
+            self.chan.closed = True
+
+    class _StuckExitChannel:
+        def settimeout(self, timeout: float | None) -> None:
+            pass
+
+        def exit_status_ready(self) -> bool:
+            return False
+
+        def recv_exit_status(self) -> int:
+            return 0
+
+        def close(self) -> None:
+            channel_closed_events.append("closed")
+
+    class _FakeStream:
+        def __init__(self, channel: _StuckExitChannel) -> None:
+            self.channel = channel
+
+        def read(self) -> bytes:
+            return b"done"
+
+    class _FakeSSHClient:
+        def load_system_host_keys(self) -> None:
+            pass
+
+        def load_host_keys(self, filename: str) -> None:
+            pass
+
+        def set_missing_host_key_policy(self, policy: paramiko.MissingHostKeyPolicy) -> None:
+            pass
+
+        def connect(self, **kwargs: Any) -> None:
+            pass
+
+        def open_sftp(self) -> _FakeSftpSession:
+            nonlocal sftp_opens
+            sftp_opens += 1
+            return _FakeSftpSession(sftp_opens)
+
+        def exec_command(
+            self, cmd: str, timeout: float | None = None
+        ) -> tuple[None, _FakeStream, _FakeStream]:
+            ch = _StuckExitChannel()
+            return None, _FakeStream(ch), _FakeStream(ch)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", _FakeSSHClient)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    tr = ParamikoTransport(
+        ServerConfig(role="primary", host="192.168.0.2"),
+        command_timeout=0.05,
+    )
+
+    # First SFTP timeout invalidates session 1 and propagates error; next call opens session 2.
+    with pytest.raises(TimeoutError):
+        tr.file_exists("/etc/named.conf")
+    assert tr.file_exists("/etc/named.conf") is True
+    assert sftp_opens == 2
+
+    # Stalled exit status raises TimeoutError cleanly and closes channel.
+    with pytest.raises(TimeoutError, match="exit status"):
+        tr.run("echo stalled")
+    assert channel_closed_events == ["closed"]
+    tr.close()

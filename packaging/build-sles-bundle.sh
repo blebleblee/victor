@@ -10,24 +10,36 @@ UV_VERSION="0.13.9"
 UV_SHA256="a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
 UV_TGZ="uv-x86_64-unknown-linux-gnu.tar.gz"
 
-# Disable container-suseconnect SCC service plugin and allow zypper exit 106
-# (ZYPPER_EXIT_INF_REPOS_SKIPPED) on unregistered build hosts.
-rm -f /usr/lib/zypp/plugins/services/container-suseconnect*
-rc=0
-zypper --non-interactive install --no-recommends \
-  curl tar gzip rpm-build findutils || rc=$?
-if [ "$rc" -ne 0 ] && [ "$rc" -ne 106 ]; then
-  exit "$rc"
+# Disable container-suseconnect SCC service plugin and install build tools only
+# if missing (allows pre-built builder images to skip zypper/uv downloads).
+if ! command -v curl >/dev/null 2>&1 \
+  || ! command -v tar >/dev/null 2>&1 \
+  || ! command -v gzip >/dev/null 2>&1 \
+  || ! command -v rpmbuild >/dev/null 2>&1 \
+  || ! command -v sha256sum >/dev/null 2>&1; then
+  rm -f /usr/lib/zypp/plugins/services/container-suseconnect*
+  rc=0
+  zypper --non-interactive install --no-recommends \
+    curl tar gzip rpm-build findutils || rc=$?
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 106 ]; then
+    exit "$rc"
+  fi
 fi
 command -v curl tar gzip rpmbuild sha256sum >/dev/null
 
-curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_TGZ}" -o "/tmp/${UV_TGZ}"
-printf '%s  %s\n' "$UV_SHA256" "/tmp/${UV_TGZ}" | sha256sum -c -
-tar -xzf "/tmp/${UV_TGZ}" -C /tmp
-UV_BIN="/tmp/uv-x86_64-unknown-linux-gnu/uv"
-rm -f "/tmp/${UV_TGZ}"
+if command -v uv >/dev/null 2>&1; then
+  UV_BIN=$(command -v uv)
+else
+  curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_TGZ}" -o "/tmp/${UV_TGZ}"
+  printf '%s  %s\n' "$UV_SHA256" "/tmp/${UV_TGZ}" | sha256sum -c -
+  tar -xzf "/tmp/${UV_TGZ}" -C /tmp
+  UV_BIN="/tmp/uv-x86_64-unknown-linux-gnu/uv"
+  rm -f "/tmp/${UV_TGZ}"
+fi
 
-"$UV_BIN" python install 3.12
+if ! "$UV_BIN" python find --managed-python 3.12 >/dev/null 2>&1; then
+  "$UV_BIN" python install 3.12
+fi
 PY_BIN=$("$UV_BIN" python find --managed-python 3.12)
 PY_HOME=$(dirname "$(dirname "$PY_BIN")")
 PY_VER=$("$PY_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
