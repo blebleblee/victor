@@ -19,6 +19,13 @@ def test_version_command() -> None:
     assert f"victor {__version__}" in result.stdout
 
 
+def test_version_option() -> None:
+    for flag in ("--version", "-V"):
+        result = runner.invoke(app, [flag])
+        assert result.exit_code == 0
+        assert f"victor {__version__}" in result.stdout
+
+
 def test_help_shows_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0

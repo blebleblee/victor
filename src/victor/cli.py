@@ -106,6 +106,28 @@ def check_local_tools() -> list[ToolCheck]:
     return results
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"victor {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show the installed Victor version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """Victor CLI root options."""
+
+
 @app.command()
 def version() -> None:
     """Show the installed Victor version."""

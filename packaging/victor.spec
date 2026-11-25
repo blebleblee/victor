@@ -7,7 +7,6 @@ Version:        %{victor_version}
 Release:        %{?victor_release}%{!?victor_release:1}%{?dist}
 Summary:        DevOps CLI for BIND9, ISC DHCP, and AdGuard Home configs
 License:        MIT
-URL:            https://github.com/example/victor
 BuildArch:      x86_64
 AutoReqProv:    no
 
