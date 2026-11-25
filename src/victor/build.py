@@ -26,6 +26,7 @@ from victor.inventory import (
     HostEntry,
     Inventory,
     ZoneExtraRecord,
+    ZoneSettings,
     inventory_dir_path,
     load_inventory,
     validate_inventory_policies,
@@ -93,6 +94,9 @@ class _ZoneDecl:
     name: str
     filename: str
     ddns_enabled: bool
+    dnssec_policy: str | None = None
+    key_directory: str | None = None
+    inline_signing: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,7 @@ class _DhcpHostView:
     mac: str
     ip: str
     zone: str
+    zone_domain: str
 
 
 def _jinja_env() -> Environment:
@@ -789,7 +794,15 @@ def build_configs(
 
     main_domain = inventory.network.main_domain.rstrip(".")
     lab_domain = inventory.network.lab_domain.rstrip(".")
-    rev_specs = reverse_subnets_for_cidr(inventory.network.subnet_cidr)
+    extra_zones = inventory.network.extra_zones or config.network.extra_zones
+
+    rev_specs: list[tuple[str, ipaddress.IPv4Network]] = []
+    seen_rev_origins: set[str] = set()
+    for cidr in [inventory.network.subnet_cidr, *(c for ez in extra_zones for c in ez.subnets)]:
+        for rev_origin, rev_net in reverse_subnets_for_cidr(cidr):
+            if rev_origin not in seen_rev_origins:
+                seen_rev_origins.add(rev_origin)
+                rev_specs.append((rev_origin, rev_net))
 
     main_zone_settings = inventory.network.zones.get("main")
     lab_zone_settings = inventory.network.zones.get("lab")
@@ -812,19 +825,43 @@ def build_configs(
             name=main_domain,
             filename=f"{main_domain}.zone",
             ddns_enabled=main_ddns,
+            dnssec_policy=main_zone_settings.dnssec_policy if main_zone_settings else None,
+            key_directory=main_zone_settings.key_directory if main_zone_settings else None,
+            inline_signing=main_zone_settings.inline_signing if main_zone_settings else False,
         ),
         _ZoneDecl(
             name=lab_domain,
             filename=f"{lab_domain}.zone",
             ddns_enabled=lab_ddns,
+            dnssec_policy=lab_zone_settings.dnssec_policy if lab_zone_settings else None,
+            key_directory=lab_zone_settings.key_directory if lab_zone_settings else None,
+            inline_signing=lab_zone_settings.inline_signing if lab_zone_settings else False,
         ),
     ]
+    for ez in extra_zones:
+        if ez.domain in (main_domain, lab_domain):
+            continue
+        ez_settings = inventory.network.zones.get(ez.domain)
+        all_zones.append(
+            _ZoneDecl(
+                name=ez.domain,
+                filename=f"{ez.domain}.zone",
+                ddns_enabled=ez.ddns_enabled or (ez.domain in ddns_set),
+                dnssec_policy=ez_settings.dnssec_policy if ez_settings else None,
+                key_directory=ez_settings.key_directory if ez_settings else None,
+                inline_signing=ez_settings.inline_signing if ez_settings else False,
+            )
+        )
     for rev_origin, _ in rev_specs:
+        rev_s = inventory.network.zones.get(rev_origin)
         all_zones.append(
             _ZoneDecl(
                 name=rev_origin,
                 filename=f"{rev_origin}.zone",
-                ddns_enabled=bool(ddns_set),
+                ddns_enabled=bool(ddns_set) or any(ez.ddns_enabled for ez in extra_zones),
+                dnssec_policy=rev_s.dnssec_policy if rev_s else None,
+                key_directory=rev_s.key_directory if rev_s else None,
+                inline_signing=rev_s.inline_signing if rev_s else False,
             )
         )
 
@@ -898,13 +935,51 @@ def build_configs(
         )
 
         # Render primary master zone files.
-        forward_specs = [
+        forward_specs: list[tuple[str, str, ZoneSettings | None, list[str]]] = [
             ("main", main_domain, main_zone_settings, main_nameservers),
             ("lab", lab_domain, lab_zone_settings, lab_nameservers),
         ]
+        for ez in extra_zones:
+            if ez.domain in (main_domain, lab_domain):
+                continue
+            ez_settings = inventory.network.zones.get(ez.domain)
+            ez_ns = (
+                ez_settings.nameservers
+                if ez_settings and ez_settings.nameservers
+                else main_nameservers
+            )
+            forward_specs.append((ez.domain, ez.domain, ez_settings, ez_ns))
+
+        # Compute automatic NS delegation records for child zones under managed parent zones.
+        delegations_by_parent: dict[str, list[ZoneExtraRecord]] = {}
+        forward_domain_set = {domain for _, domain, _, _ in forward_specs}
+        for _, child_domain, _, child_ns in forward_specs:
+            if child_domain == main_domain:
+                continue
+            parent_domain: str | None = None
+            parts = child_domain.split(".")
+            for idx_part in range(1, len(parts)):
+                candidate = ".".join(parts[idx_part:])
+                if candidate in forward_domain_set:
+                    parent_domain = candidate
+                    break
+            if parent_domain is not None:
+                delegations_by_parent.setdefault(parent_domain, []).extend(
+                    ZoneExtraRecord(owner=f"{child_domain}.", rtype="NS", rdata=ns)
+                    for ns in child_ns
+                )
+
         for z_key, domain, z_settings, z_ns in forward_specs:
             z_hosts = [h for h in active_dns_hosts if h.zone == z_key]
-            extra = z_settings.extra_records if z_settings else []
+            extra = list(z_settings.extra_records) if z_settings else []
+            existing_ns_pairs = {
+                (r.owner.lower(), r.rdata.lower()) for r in extra if r.rtype.upper() == "NS"
+            }
+            for deleg in delegations_by_parent.get(domain, []):
+                pair = (deleg.owner.lower(), deleg.rdata.lower())
+                if pair not in existing_ns_pairs:
+                    extra.append(deleg)
+                    existing_ns_pairs.add(pair)
             managed_names = {h.hostname.lower() for h in z_hosts}
             for h in z_hosts:
                 managed_names.update(a.lower() for a in h.aliases)
@@ -962,7 +1037,7 @@ def build_configs(
             for h in active_dns_hosts:
                 if h.ip is not None and h.ip in rev_net:
                     octet = str(int(h.ip.packed[3]))
-                    domain = lab_domain if h.zone == "lab" else main_domain
+                    domain = inventory.network.domain_for_zone(h.zone)
                     ptr_records.append((octet, f"{h.hostname}.{domain}"))
                     managed_octets.add(octet)
 
@@ -1008,11 +1083,12 @@ def build_configs(
 
         reserved_hosts = [
             _DhcpHostView(
-                dhcp_name=f"{h.hostname}-{h.zone}" if h.zone == "lab" else h.hostname,
+                dhcp_name=f"{h.hostname}-{h.zone}" if h.zone != "main" else h.hostname,
                 hostname=h.hostname,
                 mac=h.mac,
                 ip=str(h.ip),
                 zone=h.zone,
+                zone_domain=inventory.network.domain_for_zone(h.zone),
             )
             for h in inventory.hosts
             if h.status != "retired"
@@ -1024,6 +1100,7 @@ def build_configs(
 
         ddns_zone_names = [z.name for z in all_zones if z.ddns_enabled]
         failover_enabled = bool(secondaries)
+        allowed_query_cidrs = [str(net) for net in inventory.network.allowed_host_networks()]
 
         for idx, (srv_name, srv_cfg) in enumerate(server_items):
             my_ip = (
@@ -1048,7 +1125,9 @@ def build_configs(
                 adguard_port=srv_cfg.adguard_port,
                 listen_on_addrs="; ".join(listen_addrs),
                 subnet_cidr=inventory.network.subnet_cidr,
+                allowed_query_cidrs=allowed_query_cidrs,
                 secondary_ips=[str(s) for s in secondary_ips],
+                dnssec_policies=inventory.network.dnssec_policies,
                 ddns_key_include=inventory.network.dhcp.ddns_key_include,
                 zones_include_path=zones_include_path,
             )

@@ -12,7 +12,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from victor.config import VictorConfig
+from victor.config import HypervisorZoneConfig, VictorConfig
 from victor.parsers.dhcpd import normalize_mac
 
 HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -21,7 +21,7 @@ ROOM_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
 
 HostMode = Literal["static", "reserved", "dynamic"]
 HostStatus = Literal["active", "pending", "offline", "retired"]
-ZoneKind = Literal["main", "lab"]
+ZoneKind = str
 
 
 class DynamicPoolDef(BaseModel):
@@ -67,6 +67,12 @@ class ZoneExtraRecord(BaseModel):
     rdata: str
 
 
+class DnssecPolicyConfig(BaseModel):
+    """Named BIND9 `dnssec-policy` block stored in `inventory/network.yaml`."""
+
+    statements: list[str] = Field(default_factory=list)
+
+
 class ZoneSettings(BaseModel):
     """Metadata and non-host records for a managed BIND9 zone."""
 
@@ -80,6 +86,9 @@ class ZoneSettings(BaseModel):
         default=True,
         description="Deprecated: DDNS enablement is governed by network.ddns_zones.",
     )
+    dnssec_policy: str | None = None
+    key_directory: str | None = None
+    inline_signing: bool = False
     extra_records: list[ZoneExtraRecord] = Field(default_factory=list)
 
 
@@ -93,8 +102,34 @@ class NetworkInventory(BaseModel):
     lab_domain: str = "lab.home.arpa"
     dns_servers: list[ipaddress.IPv4Address] = Field(default_factory=list)
     ddns_zones: list[str] = Field(default_factory=list)
+    extra_zones: list[HypervisorZoneConfig] = Field(default_factory=list)
+    dnssec_policies: dict[str, DnssecPolicyConfig] = Field(default_factory=dict)
     dhcp: DhcpServiceSettings = Field(default_factory=DhcpServiceSettings)
     zones: dict[str, ZoneSettings] = Field(default_factory=dict)
+
+    def allowed_host_networks(self) -> list[ipaddress.IPv4Network]:
+        """Return primary `subnet_cidr` plus any routed `extra_zones[].subnets`."""
+        nets: list[ipaddress.IPv4Network] = [ipaddress.IPv4Network(self.subnet_cidr, strict=False)]
+        for ez in self.extra_zones:
+            for cidr in ez.subnets:
+                net = ipaddress.IPv4Network(cidr, strict=False)
+                if net not in nets:
+                    nets.append(net)
+        return nets
+
+    def domain_for_zone(self, zone: str) -> str:
+        """Resolve a host's zone identifier (`main`, `lab`, or extra zone domain) to its FQDN."""
+        clean = zone.strip().lower().rstrip(".")
+        if clean == "main":
+            return self.main_domain.rstrip(".")
+        if clean == "lab":
+            return self.lab_domain.rstrip(".")
+        for ez in self.extra_zones:
+            if ez.domain.lower() == clean:
+                return ez.domain
+        if clean in self.zones:
+            return self.zones[clean].name.rstrip(".")
+        return clean
 
     @field_validator("subnet_cidr")
     @classmethod
@@ -168,6 +203,15 @@ class HostEntry(BaseModel):
     last_seen: str | None = None
     source: str | None = None
 
+    @field_validator("zone")
+    @classmethod
+    def validate_zone(cls, value: str) -> str:
+        """Normalize zone identifier (`main`, `lab`, or extra zone domain)."""
+        clean = value.strip().lower().rstrip(".")
+        if not clean:
+            raise ValueError("Host zone cannot be empty.")
+        return clean
+
     @field_validator("hostname")
     @classmethod
     def validate_hostname(cls, value: str) -> str:
@@ -230,6 +274,7 @@ class Inventory(BaseModel):
     def validate_uniqueness_and_bounds(self) -> Inventory:
         """Enforce unique hostnames per zone, unique active IPs/MACs, and subnet bounds."""
         subnet = ipaddress.IPv4Network(self.network.subnet_cidr, strict=False)
+        allowed_nets = self.network.allowed_host_networks()
 
         for room_id, room in self.rooms.items():
             if room.start_ip not in subnet or room.end_ip not in subnet:
@@ -252,10 +297,10 @@ class Inventory(BaseModel):
                 continue
 
             if host.ip is not None:
-                if host.ip not in subnet:
+                if not any(host.ip in net for net in allowed_nets):
+                    allowed_str = ", ".join(str(n) for n in allowed_nets)
                     raise ValueError(
-                        f"Host '{host.hostname}' IP {host.ip} is outside "
-                        f"{self.network.subnet_cidr}."
+                        f"Host '{host.hostname}' IP {host.ip} is outside {allowed_str}."
                     )
                 if host.ip in seen_ips:
                     raise ValueError(

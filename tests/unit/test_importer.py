@@ -276,3 +276,98 @@ include "/etc/dhcpd.static";
     assert by_name[("host1", "main")].ip == ipaddress.IPv4Address("192.168.10.6")
     assert by_name[("primary", "main")].aliases == ["dns1"]
     assert [r.owner for r in inv.network.zones["main"].extra_records] == ["vmhost.lab.example.home."]
+
+
+def test_import_dnssec_policies_and_extra_hypervisor_zones(tmp_path: Path) -> None:
+    snap_id = "20261125T070000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named" / "master").mkdir(parents=True)
+
+    (files / "etc" / "named.conf").write_text(
+        """dnssec-policy "example-no-rotate" {
+    keys {
+        ksk key-directory lifetime unlimited algorithm ecdsap256sha256;
+        zsk key-directory lifetime unlimited algorithm ecdsap256sha256;
+    };
+};
+options { directory "/var/lib/named"; };
+zone "example.home" {
+    type master;
+    file "master/example.home.zone";
+    dnssec-policy "example-no-rotate";
+    key-directory "/var/lib/named";
+    inline-signing yes;
+};
+zone "lab.example.home" {
+    type master;
+    file "master/lab.example.home.zone";
+};
+zone "vmhost.lab.example.home" {
+    type master;
+    file "master/vmhost.lab.example.home.zone";
+};
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "example.home.zone").write_text(
+        """$TTL 1D
+@ IN SOA primary.example.home. root.example.home. ( 2026112501 3H 15M 1W 1D )
+  IN NS primary.example.home.
+primary IN A 192.168.10.2
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "lab.example.home.zone").write_text(
+        """$TTL 1D
+@ IN SOA primary.example.home. root.example.home. ( 2026112501 3H 15M 1W 1D )
+  IN NS primary.example.home.
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "vmhost.lab.example.home.zone").write_text(
+        """$TTL 1D
+@ IN SOA primary.example.home. root.example.home. ( 2026112501 3H 15M 1W 1D )
+  IN NS primary.example.home.
+vm1 IN A 192.168.50.10
+""",
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.conf").write_text(
+        "subnet 192.168.10.0 netmask 255.255.254.0 {}\n", encoding="utf-8"
+    )
+
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.10.0/23",
+                "main_domain": "example.home",
+                "lab_domain": "lab.example.home",
+                "ddns_zones": ["example.home"],
+                "extra_zones": [
+                    {
+                        "domain": "vmhost.lab.example.home",
+                        "subnets": ["192.168.50.0/24"],
+                        "ddns_enabled": False,
+                        "delegated_from": "lab.example.home",
+                    }
+                ],
+            },
+            "servers": {"primary": {"role": "primary", "host": "192.168.10.2"}},
+        }
+    )
+
+    import_snapshot_to_inventory(cfg, base_dir=tmp_path)
+    inv = load_inventory(tmp_path / "inventory")
+    assert "example-no-rotate" in inv.network.dnssec_policies
+    assert inv.network.zones["main"].dnssec_policy == "example-no-rotate"
+    assert inv.network.zones["main"].key_directory == "/var/lib/named"
+    assert inv.network.zones["main"].inline_signing is True
+    assert any(ez.domain == "vmhost.lab.example.home" for ez in inv.network.extra_zones)
+    assert inv.network.zones["vmhost.lab.example.home"].name == "vmhost.lab.example.home"
+    by_name = {(h.hostname, h.zone): h for h in inv.hosts}
+    assert ("vm1", "vmhost.lab.example.home") in by_name
+    assert by_name[("vm1", "vmhost.lab.example.home")].ip == ipaddress.IPv4Address("192.168.50.10")

@@ -4,6 +4,14 @@ All notable changes to Victor are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **BIND9 DNSSEC (`dnssec-policy` / `inline-signing`) & off-Git key backup (`src/victor/parsers/bind.py`, `src/victor/inventory.py`, `src/victor/importer.py`, `src/victor/audit.py`, `src/victor/build.py`, `src/victor/pull.py`, `src/victor/deploy.py`, `src/victor/cli.py`):**
+  - Parsed top-level `dnssec-policy` blocks and per-zone `dnssec-policy`, `key-directory`, and `inline-signing` directives; imported and rendered them cleanly in `named.conf.j2` and `named_zones.conf.j2` so BIND9 signs unsigned zones automatically while Victor keeps only unsigned zone files in Git.
+  - Added offline/live DNSSEC audit checks (referenced policy definition, `inline-signing yes;` on DDNS zones, legacy inline `DNSKEY` detection, on-host `K*.private` presence, and live `dig DNSKEY`).
+  - Added `victor backup-keys` (`backup_dnssec_keys`, `chmod 0700`/`0600` outside Git with workspace warning) and automatic primary key archival into `{backup_dir}/keys/` during `victor deploy`.
+- **Separate hypervisor/lab zones & routed subnets (`src/victor/config.py`, `src/victor/inventory.py`, `src/victor/hosts.py`, `src/victor/importer.py`, `src/victor/audit.py`, `src/victor/build.py`, `src/victor/deploy.py`):**
+  - Added `network.extra_zones` (`HypervisorZoneConfig`: `domain`, `subnets`, `ddns_enabled`, `delegated_from`) and relaxed `HostEntry.zone` beyond `main`/`lab` so dedicated zones such as `lab.example.home` and `vmhost.lab.example.home` (with routed VM subnets like `192.168.50.0/24`) are imported, audited, validated for host allocation, assigned multi-zone `/24` reverse PTR zones, given automatic deduplicated parent `NS` delegations, and smoke-tested on deploy.
+
 ### Security & Safety
 - **Privileged SSH/SFTP hardening (`src/victor/transport.py`, `src/victor/config.py`):**
   - Wrapped compound shell commands (`&&`, `||`, `;`, `|`, `>`, `<`, `*`, `$`) in `sudo -n sh -c '...'` so backup, swap, and key-staging commands run privileged end-to-end.

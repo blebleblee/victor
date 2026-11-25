@@ -12,9 +12,10 @@ from pathlib import Path
 import pytest
 
 from victor.build import BuildError, build_configs, reverse_subnets_for_cidr
-from victor.config import VictorConfig
+from victor.config import HypervisorZoneConfig, VictorConfig
 from victor.inventory import (
     DhcpServiceSettings,
+    DnssecPolicyConfig,
     DynamicPoolDef,
     HostEntry,
     Inventory,
@@ -388,3 +389,135 @@ def test_docker_validation_streams_tar_without_bind_mounts(
         assert "var/lib/named/slave" in names
     assert any("named-checkzone home.arpa" in c for c in shell_cmds)
     assert any("dhcpd -t -cf" in c for c in shell_cmds)
+
+
+def test_build_dnssec_policy_and_extra_hypervisor_zones(tmp_path: Path) -> None:
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa", "lab.home.arpa"],
+                "extra_zones": [
+                    {
+                        "domain": "vmhost.lab.home.arpa",
+                        "subnets": ["192.168.50.0/24"],
+                        "ddns_enabled": False,
+                        "delegated_from": "lab.home.arpa",
+                    }
+                ],
+            },
+            "servers": {
+                "primary": {
+                    "role": "primary",
+                    "host": "homelab-primary",
+                    "ip": "192.168.0.2",
+                },
+                "secondary": {
+                    "role": "secondary",
+                    "host": "homelab-nuc",
+                    "ip": "192.168.0.3",
+                },
+            },
+        }
+    )
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            gateway=ipaddress.IPv4Address("192.168.0.1"),
+            main_domain="home.arpa",
+            lab_domain="lab.home.arpa",
+            dns_servers=[
+                ipaddress.IPv4Address("192.168.0.2"),
+                ipaddress.IPv4Address("192.168.0.3"),
+            ],
+            ddns_zones=["home.arpa", "lab.home.arpa"],
+            dnssec_policies={
+                "home-no-rotate": DnssecPolicyConfig(
+                    statements=[
+                        "keys {",
+                        "    ksk key-directory lifetime unlimited algorithm ecdsap256sha256;",
+                        "    zsk key-directory lifetime unlimited algorithm ecdsap256sha256;",
+                        "};",
+                    ]
+                )
+            },
+            extra_zones=[
+                HypervisorZoneConfig(
+                    domain="vmhost.lab.home.arpa",
+                    subnets=["192.168.50.0/24"],
+                    ddns_enabled=False,
+                    delegated_from="lab.home.arpa",
+                )
+            ],
+            zones={
+                "main": ZoneSettings(
+                    name="home.arpa",
+                    serial=2026112501,
+                    nameservers=["ns1.home.arpa.", "ns2.home.arpa."],
+                    dnssec_policy="home-no-rotate",
+                    key_directory="/var/lib/named",
+                    inline_signing=True,
+                ),
+                "lab": ZoneSettings(
+                    name="lab.home.arpa",
+                    serial=2026112501,
+                    nameservers=["ns1.home.arpa.", "ns2.home.arpa."],
+                ),
+                "vmhost.lab.home.arpa": ZoneSettings(
+                    name="vmhost.lab.home.arpa",
+                    serial=2026112501,
+                    nameservers=["ns1.home.arpa.", "ns2.home.arpa."],
+                ),
+            },
+        ),
+        hosts=[
+            HostEntry(
+                hostname="vm1",
+                zone="vmhost.lab.home.arpa",
+                ip=ipaddress.IPv4Address("192.168.50.10"),
+                mode="static",
+                status="active",
+            )
+        ],
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    build_configs(
+        cfg,
+        base_dir=tmp_path,
+        validate=False,
+        now=datetime(2026, 11, 25, 8, 0, 0, tzinfo=UTC),
+    )
+
+    gen = tmp_path / "generated" / "primary"
+    named_conf = (gen / "etc" / "named.conf").read_text(encoding="utf-8")
+    zones_conf = (gen / "etc" / "named.d" / "victor-zones.conf").read_text(encoding="utf-8")
+    parsed_named = parse_named_conf(
+        named_conf,
+        file_loader=lambda p: zones_conf if p.endswith("victor-zones.conf") else None,
+    )
+    assert "home-no-rotate" in parsed_named.dnssec_policies
+    assert parsed_named.zones["home.arpa"].dnssec_policy == "home-no-rotate"
+    assert parsed_named.zones["home.arpa"].inline_signing is True
+    assert "vmhost.lab.home.arpa" in parsed_named.zones
+    assert "50.168.192.in-addr.arpa" in parsed_named.zones
+
+    lab_zone = parse_zone_file(
+        (gen / "var" / "lib" / "named" / "master" / "lab.home.arpa.zone").read_text(
+            encoding="utf-8"
+        ),
+        origin="lab.home.arpa",
+    )
+    assert any(r.owner == "vmhost.lab.home.arpa." and r.rtype == "NS" for r in lab_zone.records)
+
+    rev_zone = parse_zone_file(
+        (gen / "var" / "lib" / "named" / "master" / "50.168.192.in-addr.arpa.zone").read_text(
+            encoding="utf-8"
+        ),
+        origin="50.168.192.in-addr.arpa",
+    )
+    assert any(
+        r.owner == "10" and r.rtype == "PTR" and r.rdata == "vm1.vmhost.lab.home.arpa."
+        for r in rev_zone.records
+    )

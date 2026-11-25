@@ -9,7 +9,7 @@ from pathlib import Path
 import paramiko
 
 from victor.config import ServerConfig, VictorConfig
-from victor.pull import pull_snapshots
+from victor.pull import backup_dnssec_keys, pull_snapshots
 from victor.transport import CommandResult, RemoteTransport
 
 
@@ -403,3 +403,63 @@ def test_pull_follows_dhcpd_includes_and_skips_dnssec_private_artifacts(tmp_path
     assert "<REDACTED_BY_VICTOR>" in static_text
     assert "host nas" in static_text
     assert any("Skipped 1 DNSSEC private key file(s)" in w for w in snap.warnings)
+
+
+def test_backup_dnssec_keys_off_git_and_workspace_warning(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    outside_dir = tmp_path / "off-git-backups"
+
+    remote_files = {
+        "/etc/rndc.key": b"RNDC-SECRET",
+        "/etc/named.d/ddns.key": b"TSIG-SECRET",
+        "/var/lib/named/Khome.arpa.+013+11111.private": b"PRIVATE-KEY",
+        "/var/lib/named/Khome.arpa.+013+11111.key": b"PUBLIC-KEY",
+        "/var/lib/named/Khome.arpa.+013+11111.state": b"STATE-DATA",
+        "/var/lib/named/dsset-home.arpa.": b"DSSET-DATA",
+        "/var/lib/named/home.arpa.zone": b"$TTL 1D\n",
+    }
+
+    def factory(_srv: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files=remote_files,
+            dirs={
+                "/etc/named.d": ["/etc/named.d/ddns.key"],
+                "/var/lib/named": [
+                    "/var/lib/named/Khome.arpa.+013+11111.private",
+                    "/var/lib/named/Khome.arpa.+013+11111.key",
+                    "/var/lib/named/Khome.arpa.+013+11111.state",
+                    "/var/lib/named/dsset-home.arpa.",
+                    "/var/lib/named/home.arpa.zone",
+                ],
+            },
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    res = backup_dnssec_keys(
+        cfg,
+        base_dir=repo_dir,
+        output_dir=outside_dir,
+        transport_factory=factory,
+        now=datetime(2026, 11, 25, 8, 0, 0, tzinfo=UTC),
+    )
+    assert res.files_saved == 6
+    assert res.warnings == []
+    assert (res.backup_dir.stat().st_mode & 0o777) == 0o700
+    saved_priv = (
+        res.backup_dir / "primary" / "var" / "lib" / "named" / "Khome.arpa.+013+11111.private"
+    )
+    assert saved_priv.read_bytes() == b"PRIVATE-KEY"
+    assert (saved_priv.stat().st_mode & 0o777) == 0o600
+    assert not (res.backup_dir / "primary" / "var" / "lib" / "named" / "home.arpa.zone").exists()
+
+    inside_res = backup_dnssec_keys(
+        cfg,
+        base_dir=repo_dir,
+        output_dir=repo_dir / "unsafe-keys",
+        transport_factory=factory,
+    )
+    assert any("do NOT commit private keys to Git" in w for w in inside_res.warnings)

@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from victor.build import BuildManifest, build_configs
-from victor.config import ServerConfig, VictorConfig
+from victor.config import HypervisorZoneConfig, ServerConfig, VictorConfig
 from victor.deploy import DeployError, deploy_workspace
 from victor.inventory import (
     DhcpServiceSettings,
@@ -667,3 +667,82 @@ def test_deploy_secondary_without_zone_files_creates_named_data_dirs_before_chec
     )
     assert report.succeeded is True
     assert report.servers["secondary"].validated is True
+
+
+def test_deploy_backs_up_primary_keys_and_smokes_extra_zones(tmp_path: Path) -> None:
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa", "lab.home.arpa"],
+                "extra_zones": [
+                    {
+                        "domain": "vmhost.lab.home.arpa",
+                        "subnets": ["192.168.50.0/24"],
+                        "ddns_enabled": False,
+                        "delegated_from": "lab.home.arpa",
+                    }
+                ],
+            },
+            "servers": {
+                "primary": {"role": "primary", "host": "192.168.0.2", "use_sudo": True},
+                "secondary": {"role": "secondary", "host": "192.168.0.3", "use_sudo": True},
+            },
+        }
+    )
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            gateway=ipaddress.IPv4Address("192.168.0.1"),
+            extra_zones=[
+                HypervisorZoneConfig(
+                    domain="vmhost.lab.home.arpa",
+                    subnets=["192.168.50.0/24"],
+                    ddns_enabled=False,
+                    delegated_from="lab.home.arpa",
+                )
+            ],
+        ),
+        hosts=[
+            HostEntry(
+                hostname="vm1",
+                zone="vmhost.lab.home.arpa",
+                ip=ipaddress.IPv4Address("192.168.50.10"),
+                mode="static",
+                status="active",
+            )
+        ],
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    build_configs(cfg, base_dir=tmp_path, validate=False)
+
+    transports: dict[str, FakeDeployTransport] = {}
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        files = {
+            "/etc/named.conf": b"// old named\n",
+            "/etc/dhcpd.conf": b"# old dhcpd\n",
+        }
+        if srv.role == "primary":
+            files["/var/lib/named/Khome.arpa.+013+21026.private"] = b"KEY"
+        tr = FakeDeployTransport(srv, files=files)
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        cfg,
+        base_dir=tmp_path,
+        auto_approve=True,
+        allow_unvalidated=True,
+        transport_factory=factory,
+    )
+    assert report.succeeded is True
+    assert any(
+        "/keys/" in c and "K*.private" in c and "chmod 700" in c
+        for c in transports["primary"].commands
+    )
+    assert any(
+        "dig @127.0.0.1 vmhost.lab.home.arpa SOA" in c for c in transports["primary"].commands
+    )

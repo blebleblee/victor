@@ -602,3 +602,41 @@ servers:
     assert disc_table.exit_code == 0
     assert "Dry-run mode" in disc_table.stdout
     assert "unknown-ddee88" in disc_table.stdout
+
+
+def test_backup_keys_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from victor.pull import KeyBackupResult
+
+    cfg_path = tmp_path / "victor.yaml"
+    cfg_path.write_text(
+        "servers:\n  primary:\n    role: primary\n    host: 192.168.0.2\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path.parent / f"{tmp_path.name}-keys"
+    captured: dict[str, object] = {}
+
+    def _fake_backup(
+        config: object,
+        *,
+        base_dir: Path,
+        output_dir: Path | None,
+        server_filter: str | None,
+    ) -> KeyBackupResult:
+        captured["base_dir"] = base_dir
+        captured["output_dir"] = output_dir
+        captured["server_filter"] = server_filter
+        return KeyBackupResult(
+            backup_id="20261125T080000Z",
+            backup_dir=out_dir / "20261125T080000Z",
+            files_saved=4,
+            warnings=[],
+        )
+
+    monkeypatch.setattr("victor.cli.backup_dnssec_keys", _fake_backup)
+    res = runner.invoke(
+        app,
+        ["backup-keys", "--config", str(cfg_path), "-o", str(out_dir)],
+    )
+    assert res.exit_code == 0
+    assert "Backed up 4 key/secret file(s)" in res.stdout
+    assert captured["output_dir"] == out_dir

@@ -66,8 +66,8 @@ host {{ h.dhcp_name }} {
     fixed-address {{ h.ip }};
     option host-name "{{ h.hostname }}";
     ddns-hostname "{{ h.hostname }}";
-{% if h.zone == "lab" %}
-    option domain-name "{{ lab_domain }}";
+{% if h.zone != "main" %}
+    option domain-name "{{ h.zone_domain }}";
 {% endif %}
 }
 {% endfor %}

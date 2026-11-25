@@ -30,7 +30,17 @@ class BindZoneConfig(BaseModel):
     also_notify: list[str] = Field(default_factory=list)
     allow_update: list[str] = Field(default_factory=list)
     update_policy: list[str] = Field(default_factory=list)
+    dnssec_policy: str | None = None
+    key_directory: str | None = None
+    inline_signing: bool | None = None
     source_file: str | None = None
+
+
+class BindDnssecPolicy(BaseModel):
+    """Parsed `dnssec-policy` block from named.conf."""
+
+    name: str
+    statements: list[str] = Field(default_factory=list)
 
 
 class NamedConfig(BaseModel):
@@ -43,6 +53,7 @@ class NamedConfig(BaseModel):
     allow_transfer: list[str] = Field(default_factory=list)
     also_notify: list[str] = Field(default_factory=list)
     dnssec_validation: str | None = None
+    dnssec_policies: dict[str, BindDnssecPolicy] = Field(default_factory=dict)
     keys: list[str] = Field(default_factory=list)
     key_includes: list[str] = Field(default_factory=list)
     zones: dict[str, BindZoneConfig] = Field(default_factory=dict)
@@ -298,7 +309,40 @@ def _parse_zone_block(zone_name: str, inner: list[_Token], source_file: str) -> 
             zone.allow_update = _extract_address_list(stmt)
         elif key == "update-policy":
             zone.update_policy = _extract_brace_items(stmt)
+        elif key == "dnssec-policy" and stmt:
+            zone.dnssec_policy = stmt[0].value
+        elif key == "key-directory" and stmt:
+            zone.key_directory = stmt[0].value
+        elif key == "inline-signing" and stmt:
+            zone.inline_signing = stmt[0].value.lower() == "yes"
     return zone
+
+
+def _format_block_statements(tokens: list[_Token]) -> list[str]:
+    """Render inner block tokens deterministically into semicolon-terminated statements."""
+    statements: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if tokens[i].kind == "semi":
+            i += 1
+            continue
+        stmt, i = _read_until_semi(tokens, i)
+        if not stmt:
+            continue
+        rendered: list[str] = []
+        j = 0
+        while j < len(stmt):
+            t = stmt[j]
+            if t.kind == "lbrace":
+                inner, j = _read_block(stmt, j)
+                sub = _format_block_statements(inner)
+                rendered.append("{ " + " ".join(sub) + " }")
+                continue
+            rendered.append(f'"{t.value}"' if t.kind == "string" else t.value)
+            j += 1
+        statements.append(" ".join(rendered) + ";")
+    return statements
 
 
 def make_snapshot_file_loader(files_root: Path) -> FileLoader:
@@ -392,6 +436,18 @@ def parse_named_conf(
                     j += 1
                 inner, i = _read_block(tokens, j)
                 _parse_tokens(inner, current_path)
+                continue
+
+            if kw == "dnssec-policy" and i + 1 < n:
+                pol_name = tokens[i + 1].value
+                j = i + 2
+                while j < n and tokens[j].kind != "lbrace":
+                    j += 1
+                inner, i = _read_block(tokens, j)
+                config.dnssec_policies[pol_name] = BindDnssecPolicy(
+                    name=pol_name,
+                    statements=_format_block_statements(inner),
+                )
                 continue
 
             if kw == "key" and i + 1 < n:

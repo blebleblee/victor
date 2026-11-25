@@ -54,6 +54,32 @@ class ServerConfig(BaseModel):
     paths: ServerPaths = Field(default_factory=ServerPaths)
 
 
+class HypervisorZoneConfig(BaseModel):
+    """Additional routed or hypervisor DNS zone hosted on primary and secondary."""
+
+    domain: str
+    subnets: list[str] = Field(default_factory=list)
+    ddns_enabled: bool = False
+    delegated_from: str | None = None
+
+    @field_validator("domain", "delegated_from")
+    @classmethod
+    def normalize_domain(cls, value: str | None) -> str | None:
+        """Strip trailing dots and reject blank domains."""
+        if value is None:
+            return None
+        clean = value.strip().rstrip(".")
+        if not clean:
+            raise ValueError("Zone domain cannot be empty.")
+        return clean
+
+    @field_validator("subnets")
+    @classmethod
+    def validate_subnets(cls, value: list[str]) -> list[str]:
+        """Validate CIDR notation for each routed subnet."""
+        return [str(ipaddress.IPv4Network(cidr, strict=False)) for cidr in value]
+
+
 class NetworkPolicy(BaseModel):
     """Top-level network and zone policy managed by Victor."""
 
@@ -61,15 +87,32 @@ class NetworkPolicy(BaseModel):
     main_domain: str = Field(default="home.arpa")
     lab_domain: str = Field(default="lab.home.arpa")
     ddns_zones: list[str] = Field(default_factory=list)
+    extra_zones: list[HypervisorZoneConfig] = Field(default_factory=list)
 
     @field_validator("subnet_cidr")
     @classmethod
     def validate_cidr(cls, value: str) -> str:
         """Validate IPv4/IPv6 network CIDR notation."""
-        import ipaddress
-
         network = ipaddress.ip_network(value, strict=False)
         return str(network)
+
+    def all_forward_zones(self) -> list[str]:
+        """Return deduplicated list of configured forward zones (`main`, `lab`, `extra_zones`)."""
+        zones: list[str] = []
+        for raw in (self.main_domain, self.lab_domain, *(z.domain for z in self.extra_zones)):
+            clean = raw.strip().rstrip(".")
+            if clean and clean not in zones:
+                zones.append(clean)
+        return zones
+
+    def all_managed_cidrs(self) -> list[str]:
+        """Return `subnet_cidr` followed by all deduplicated `extra_zones[].subnets`."""
+        cidrs: list[str] = [self.subnet_cidr]
+        for zone in self.extra_zones:
+            for cidr in zone.subnets:
+                if cidr not in cidrs:
+                    cidrs.append(cidr)
+        return cidrs
 
 
 class WorkspaceLayout(BaseModel):

@@ -15,6 +15,7 @@ from victor.config import VictorConfig
 from victor.inventory import (
     HOSTNAME_RE,
     DhcpServiceSettings,
+    DnssecPolicyConfig,
     DynamicPoolDef,
     HostEntry,
     Inventory,
@@ -29,6 +30,7 @@ from victor.inventory import (
     validate_inventory_policies,
 )
 from victor.parsers.bind import (
+    BindZoneConfig,
     BindZoneFile,
     make_snapshot_file_loader,
     parse_named_conf,
@@ -97,6 +99,7 @@ def _build_zone_settings(
     domain: str,
     zone_file: BindZoneFile | None,
     ddns_enabled: bool,
+    zone_decl: BindZoneConfig | None = None,
 ) -> ZoneSettings:
     if zone_file is None:
         return ZoneSettings(
@@ -106,6 +109,9 @@ def _build_zone_settings(
             serial=1,
             nameservers=[f"ns1.{domain}."],
             ddns_enabled=ddns_enabled,
+            dnssec_policy=zone_decl.dnssec_policy if zone_decl else None,
+            key_directory=zone_decl.key_directory if zone_decl else None,
+            inline_signing=bool(zone_decl.inline_signing) if zone_decl else False,
         )
 
     nameservers = [r.rdata.strip() for r in zone_file.records if r.rtype == "NS"]
@@ -117,6 +123,9 @@ def _build_zone_settings(
         serial=zone_file.soa.serial if zone_file.soa else 1,
         nameservers=nameservers,
         ddns_enabled=ddns_enabled,
+        dnssec_policy=zone_decl.dnssec_policy if zone_decl else None,
+        key_directory=zone_decl.key_directory if zone_decl else None,
+        inline_signing=bool(zone_decl.inline_signing) if zone_decl else False,
     )
 
 
@@ -168,25 +177,31 @@ def import_snapshot_to_inventory(
 
     main_domain = config.network.main_domain.rstrip(".")
     lab_domain = config.network.lab_domain.rstrip(".")
-    zone_pairs: tuple[tuple[ZoneKind, str], ...] = (
+    zone_pairs: list[tuple[ZoneKind, str]] = [
         ("main", main_domain),
         ("lab", lab_domain),
-    )
+    ]
+    for ez in config.network.extra_zones:
+        if ez.domain not in (main_domain, lab_domain):
+            zone_pairs.append((ez.domain, ez.domain))
 
-    zone_files: dict[ZoneKind, BindZoneFile | None] = {"main": None, "lab": None}
+    zone_decls: dict[ZoneKind, BindZoneConfig | None] = {}
+    zone_files: dict[ZoneKind, BindZoneFile | None] = {}
     for zone_key, domain in zone_pairs:
-        if named_cfg is not None and domain in named_cfg.zones:
-            z_cfg = named_cfg.zones[domain]
-            if z_cfg.file:
-                z_path = resolve_bind_zone_path(z_cfg.file, named_cfg.directory)
-                z_text = loader(z_path)
-                if z_text is not None:
-                    zone_files[zone_key] = parse_zone_file(z_text, origin=domain)
-                else:
-                    result.warnings.append(f"Zone file {z_path} for '{domain}' missing.")
+        z_cfg = named_cfg.zones.get(domain) if named_cfg is not None else None
+        zone_decls[zone_key] = z_cfg
+        zone_files[zone_key] = None
+        if z_cfg is not None and z_cfg.file:
+            z_path = resolve_bind_zone_path(
+                z_cfg.file, named_cfg.directory if named_cfg else "/var/lib/named"
+            )
+            z_text = loader(z_path)
+            if z_text is not None:
+                zone_files[zone_key] = parse_zone_file(z_text, origin=domain)
+            else:
+                result.warnings.append(f"Zone file {z_path} for '{domain}' missing.")
 
     # Network & DHCP metadata
-    subnet = ipaddress.IPv4Network(config.network.subnet_cidr, strict=False)
     gateway: ipaddress.IPv4Address | None = None
     dynamic_pools: list[DynamicPoolDef] = []
     matching_subnet = next(
@@ -260,26 +275,23 @@ def import_snapshot_to_inventory(
             dhcp_settings.split = peer.split
 
     zone_settings: dict[str, ZoneSettings] = {
-        "main": _build_zone_settings(
-            domain=main_domain,
-            zone_file=zone_files["main"],
-            ddns_enabled=main_domain in config.network.ddns_zones,
-        ),
-        "lab": _build_zone_settings(
-            domain=lab_domain,
-            zone_file=zone_files["lab"],
-            ddns_enabled=lab_domain in config.network.ddns_zones,
-        ),
+        zone_key: _build_zone_settings(
+            domain=domain,
+            zone_file=zone_files[zone_key],
+            ddns_enabled=(
+                domain in config.network.ddns_zones
+                or any(ez.domain == domain and ez.ddns_enabled for ez in config.network.extra_zones)
+            ),
+            zone_decl=zone_decls.get(zone_key),
+        )
+        for zone_key, domain in zone_pairs
     }
 
     # Index A records by IP across zone files to aid zone detection for DHCP reservations.
-    lab_ips: set[ipaddress.IPv4Address] = set()
-    main_ips: set[ipaddress.IPv4Address] = set()
-    zone_ip_sets: tuple[tuple[ZoneKind, set[ipaddress.IPv4Address]], ...] = (
-        ("main", main_ips),
-        ("lab", lab_ips),
-    )
-    for z_key, target_set in zone_ip_sets:
+    zone_ip_sets: dict[ZoneKind, set[ipaddress.IPv4Address]] = {
+        zone_key: set() for zone_key, _ in zone_pairs
+    }
+    for z_key, target_set in zone_ip_sets.items():
         zf = zone_files[z_key]
         if zf is None:
             continue
@@ -287,6 +299,14 @@ def import_snapshot_to_inventory(
             if rec.rtype == "A":
                 with contextlib.suppress(ipaddress.AddressValueError):
                     target_set.add(ipaddress.IPv4Address(rec.rdata.strip()))
+
+    allowed_nets = [
+        ipaddress.IPv4Network(c, strict=False) for c in config.network.all_managed_cidrs()
+    ]
+    extra_zone_subnets: dict[str, list[ipaddress.IPv4Network]] = {
+        ez.domain: [ipaddress.IPv4Network(c, strict=False) for c in ez.subnets]
+        for ez in config.network.extra_zones
+    }
 
     imported_hosts: list[HostEntry] = []
     hosts_by_ip: dict[ipaddress.IPv4Address, HostEntry] = {}
@@ -307,20 +327,30 @@ def import_snapshot_to_inventory(
             )
             continue
 
-        if addr not in subnet:
+        if not any(addr in net for net in allowed_nets):
             result.warnings.append(
-                f"Skipped DHCP host '{res.name}' ({addr}) outside subnet {subnet}."
+                f"Skipped DHCP host '{res.name}' ({addr}) outside configured subnets."
             )
             continue
 
         raw_name = res.ddns_hostname or res.hostname or res.name
+        clean_raw = raw_name.lower().rstrip(".")
         zone_choice: ZoneKind = "main"
-        if raw_name.lower().rstrip(".").endswith(f".{lab_domain}") or (
-            addr in lab_ips and addr not in main_ips
-        ):
-            zone_choice = "lab"
+        domain_for_zone = main_domain
+        for z_key, domain in reversed(zone_pairs):
+            if clean_raw.endswith(f".{domain.lower()}") or (
+                z_key != "main" and addr in zone_ip_sets[z_key] and addr not in zone_ip_sets["main"]
+            ):
+                zone_choice = z_key
+                domain_for_zone = domain
+                break
+        if zone_choice == "main":
+            for ez_domain, ez_nets in extra_zone_subnets.items():
+                if any(addr in n for n in ez_nets):
+                    zone_choice = ez_domain
+                    domain_for_zone = ez_domain
+                    break
 
-        domain_for_zone = lab_domain if zone_choice == "lab" else main_domain
         label = _normalize_label(raw_name, domain_for_zone) or _normalize_label(
             res.name, domain_for_zone
         )
@@ -383,7 +413,8 @@ def import_snapshot_to_inventory(
                     continue
 
                 simple_label = _direct_zone_child_label(rec.fqdn, domain)
-                if addr not in subnet or simple_label is None:
+                in_managed_net = any(addr in net for net in allowed_nets)
+                if not in_managed_net or simple_label is None:
                     zone_settings[z_key].extra_records.append(
                         ZoneExtraRecord(
                             owner=_fqdn_owner(rec.fqdn, domain),
@@ -504,6 +535,14 @@ def import_snapshot_to_inventory(
                 result.extra_records += 1
             zone_settings[z_name] = rev_settings
 
+    dnssec_policies_inv = (
+        {
+            pol_name: DnssecPolicyConfig(statements=list(pol.statements))
+            for pol_name, pol in named_cfg.dnssec_policies.items()
+        }
+        if named_cfg is not None
+        else {}
+    )
     network_inv = NetworkInventory(
         subnet_cidr=config.network.subnet_cidr,
         gateway=gateway,
@@ -511,6 +550,8 @@ def import_snapshot_to_inventory(
         lab_domain=lab_domain,
         dns_servers=dns_servers,
         ddns_zones=list(config.network.ddns_zones),
+        extra_zones=list(config.network.extra_zones),
+        dnssec_policies=dnssec_policies_inv,
         dhcp=dhcp_settings,
         zones=zone_settings,
     )

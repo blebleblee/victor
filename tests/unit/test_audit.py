@@ -289,3 +289,162 @@ def test_audit_live_checks_and_soa_drift(tmp_path: Path) -> None:
     assert by_id["live.dhcp.syntax"].severity == "pass"
     assert by_id["live.adguard.dig"].severity == "pass"
     assert by_id["live.bind.soa_sync.home.arpa"].severity == "warn"
+
+
+def test_audit_dnssec_and_extra_hypervisor_zones(tmp_path: Path) -> None:
+    snap_root = _seed_healthy_snapshot(tmp_path)
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa", "lab.home.arpa"],
+                "extra_zones": [
+                    {
+                        "domain": "vmhost.home.arpa",
+                        "subnets": ["192.168.50.0/24"],
+                        "ddns_enabled": False,
+                    }
+                ],
+            },
+            "servers": {
+                "primary": {"role": "primary", "host": "192.168.0.2", "use_sudo": True},
+                "secondary": {"role": "secondary", "host": "192.168.0.3", "use_sudo": True},
+            },
+        }
+    )
+
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/etc/named.conf",
+        """
+        dnssec-policy "home-no-rotate" {
+            keys {
+                ksk key-directory lifetime unlimited algorithm ecdsap256sha256;
+                zsk key-directory lifetime unlimited algorithm ecdsap256sha256;
+            };
+        };
+        options {
+            directory "/var/lib/named";
+            forwarders { 127.0.0.1 port 5353; };
+            forward only;
+            allow-transfer { 192.168.0.3; };
+            also-notify { 192.168.0.3; };
+        };
+        zone "home.arpa" IN {
+            type master;
+            file "master/home.arpa.zone";
+            allow-update { key "dhcp-key"; };
+            dnssec-policy "home-no-rotate";
+            key-directory "/var/lib/named";
+            inline-signing yes;
+        };
+        zone "lab.home.arpa" IN {
+            type master;
+            file "master/lab.home.arpa.zone";
+            allow-update { key "dhcp-key"; };
+        };
+        zone "vmhost.home.arpa" IN {
+            type master;
+            file "master/vmhost.home.arpa.zone";
+        };
+        zone "50.168.192.in-addr.arpa" IN {
+            type master;
+            file "master/50.168.192.in-addr.arpa.zone";
+        };
+        """,
+    )
+    _write_snapshot_file(
+        snap_root,
+        "secondary",
+        "/etc/named.conf",
+        """
+        options {
+            directory "/var/lib/named";
+            forwarders { 127.0.0.1 port 5353; };
+            forward only;
+        };
+        zone "home.arpa" IN { type slave; file "slave/home.arpa.zone"; masters { 192.168.0.2; }; };
+        zone "lab.home.arpa" IN {
+            type slave;
+            file "slave/lab.home.arpa.zone";
+            masters { 192.168.0.2; };
+        };
+        zone "vmhost.home.arpa" IN {
+            type slave;
+            file "slave/vmhost.home.arpa.zone";
+            masters { 192.168.0.2; };
+        };
+        zone "50.168.192.in-addr.arpa" IN {
+            type slave;
+            file "slave/50.168.192.in-addr.arpa.zone";
+            masters { 192.168.0.2; };
+        };
+        """,
+    )
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/var/lib/named/master/vmhost.home.arpa.zone",
+        "$TTL 1D\n@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )\n"
+        "  IN NS ns1.home.arpa.\nvm1 IN A 192.168.50.10\n",
+    )
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/var/lib/named/master/50.168.192.in-addr.arpa.zone",
+        "$TTL 1D\n@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )\n"
+        "  IN NS ns1.home.arpa.\n10 IN PTR vm1.vmhost.home.arpa.\n",
+    )
+
+    class _DnssecLiveTransport(_FakeLiveTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            if command.startswith("ls -1 ") and ".private" in command:
+                return CommandResult(
+                    command, 0, "/var/lib/named/Khome.arpa.+013+12345.private\n", ""
+                )
+            if " DNSKEY " in command:
+                return CommandResult(command, 0, "257 3 13 AwEAA...\n", "")
+            return super().run(command, sudo=sudo)
+
+    report = audit_workspace(
+        cfg,
+        base_dir=tmp_path,
+        live=True,
+        transport_factory=lambda s: _DnssecLiveTransport(s, secondary_lag=False),
+    )
+    by_id = {f.check_id: f for f in report.findings}
+    assert by_id["bind.zone.home.arpa.dnssec_policy"].severity == "pass"
+    assert by_id["bind.zone.vmhost.home.arpa"].severity == "pass"
+    assert by_id["bind.zone.50.168.192.in-addr.arpa"].severity == "pass"
+    assert by_id["live.bind.dnssec_keys.home.arpa"].severity == "pass"
+    assert by_id["live.bind.dnskey.home.arpa"].severity == "pass"
+    assert not report.has_failures(strict=True)
+
+    # Now reference an undefined dnssec-policy without inline-signing and drop live key.
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/etc/named.conf",
+        """
+        options { directory "/var/lib/named"; };
+        zone "home.arpa" IN {
+            type master;
+            file "master/home.arpa.zone";
+            allow-update { key "dhcp-key"; };
+            dnssec-policy "missing-policy";
+        };
+        """,
+    )
+    bad_report = audit_workspace(
+        cfg,
+        base_dir=tmp_path,
+        live=True,
+        transport_factory=lambda s: _FakeLiveTransport(s),
+    )
+    bad_by_id = {f.check_id: f for f in bad_report.findings}
+    assert bad_by_id["bind.zone.home.arpa.dnssec_policy"].severity == "fail"
+    assert bad_by_id["bind.zone.home.arpa.inline_signing"].severity == "warn"
+    assert bad_by_id["live.bind.dnssec_keys.home.arpa"].severity == "fail"

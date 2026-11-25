@@ -785,6 +785,22 @@ def deploy_workspace(
 
             backups_by_server[srv_name] = (backup_dir, backed_up, created)
 
+            # Safeguard on-host DNSSEC private/state keys & TSIG/rndc keys inside backup_dir/keys
+            # without storing secrets in Git (B2).
+            if srv_cfg.role == "primary":
+                key_bak_dir = posixpath.join(backup_dir, "keys")
+                data_dir_q = shlex.quote(srv_cfg.paths.named_data_dir)
+                inc_dir_q = shlex.quote(srv_cfg.paths.named_include_dir)
+                tr.run(
+                    f"mkdir -p {shlex.quote(key_bak_dir)} && "
+                    f"chmod 700 {shlex.quote(key_bak_dir)} && "
+                    f"cp -p {data_dir_q}/K*.private {data_dir_q}/K*.key "
+                    f"{data_dir_q}/K*.state {data_dir_q}/dsset-* "
+                    f"{inc_dir_q}/*.key /etc/rndc.key "
+                    f"{shlex.quote(key_bak_dir)}/ 2>/dev/null || true",
+                    sudo=True,
+                )
+
             for remote_path, data in final_payloads[srv_name]:
                 staged_path = posixpath.join(stage_dir, remote_path.lstrip("/"))
                 tr.write_bytes(staged_path, data)
@@ -802,10 +818,7 @@ def deploy_workspace(
             srv_res.validated = True
 
         # Phase 3: Swap live files, thaw DDNS zones, reload/restart services, smoke test.
-        smoke_zones: list[str] = [
-            config.network.main_domain.rstrip("."),
-            config.network.lab_domain.rstrip("."),
-        ]
+        smoke_zones: list[str] = list(config.network.all_forward_zones())
         for z in ddns_zones:
             if z not in smoke_zones:
                 smoke_zones.append(z)

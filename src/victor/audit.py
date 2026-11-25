@@ -124,7 +124,7 @@ def _ip_in_range(ip: ipaddress.IPv4Address, start_s: str, end_s: str) -> bool:
 
 def _expected_zones(config: VictorConfig) -> list[str]:
     zones: list[str] = []
-    for z in (config.network.main_domain, config.network.lab_domain, *config.network.ddns_zones):
+    for z in (*config.network.all_forward_zones(), *config.network.ddns_zones):
         clean = z.strip().rstrip(".")
         if clean and clean not in zones:
             zones.append(clean)
@@ -132,15 +132,18 @@ def _expected_zones(config: VictorConfig) -> list[str]:
 
 
 def _expected_reverse_zones(config: VictorConfig) -> list[str]:
-    try:
-        net = ipaddress.IPv4Network(config.network.subnet_cidr, strict=False)
-    except ValueError:
-        return []
-    blocks = list(net.subnets(new_prefix=24)) if net.prefixlen < 24 else [net]
     origins: list[str] = []
-    for block in blocks:
-        octets = str(block.network_address).split(".")
-        origins.append(f"{octets[2]}.{octets[1]}.{octets[0]}.in-addr.arpa")
+    for cidr in config.network.all_managed_cidrs():
+        try:
+            net = ipaddress.IPv4Network(cidr, strict=False)
+        except ValueError:
+            continue
+        blocks = list(net.subnets(new_prefix=24)) if net.prefixlen < 24 else [net]
+        for block in blocks:
+            octets = str(block.network_address).split(".")
+            origin = f"{octets[2]}.{octets[1]}.{octets[0]}.in-addr.arpa"
+            if origin not in origins:
+                origins.append(origin)
     return origins
 
 
@@ -238,10 +241,9 @@ def _audit_bind_server(
         )
 
     expected_type = "master" if server_cfg.role == "primary" else "slave"
-    try:
-        target_net = ipaddress.ip_network(config.network.subnet_cidr, strict=False)
-    except ValueError:
-        target_net = None
+    allowed_nets = [
+        ipaddress.ip_network(cidr, strict=False) for cidr in config.network.all_managed_cidrs()
+    ]
 
     for rev_zone in _expected_reverse_zones(config):
         rz = named_cfg.zones.get(rev_zone)
@@ -379,6 +381,54 @@ def _audit_bind_server(
                     )
                 )
 
+            if zone.dnssec_policy:
+                if (
+                    zone.dnssec_policy not in ("default", "insecure")
+                    and zone.dnssec_policy not in named_cfg.dnssec_policies
+                ):
+                    findings.append(
+                        AuditFinding(
+                            check_id=f"bind.zone.{zone_name}.dnssec_policy",
+                            category="bind",
+                            severity="fail",
+                            server=server_name,
+                            title=(
+                                f"Undefined dnssec-policy '{zone.dnssec_policy}' on '{zone_name}'"
+                            ),
+                            detail="Policy referenced on zone was not found in named.conf.",
+                        )
+                    )
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check_id=f"bind.zone.{zone_name}.dnssec_policy",
+                            category="bind",
+                            severity="pass",
+                            server=server_name,
+                            title=(
+                                f"DNSSEC policy '{zone.dnssec_policy}' configured on '{zone_name}'"
+                            ),
+                            detail=(
+                                f"inline-signing={'yes' if zone.inline_signing else 'no'}, "
+                                f"key-directory={zone.key_directory or named_cfg.directory}"
+                            ),
+                        )
+                    )
+                if zone_name in config.network.ddns_zones and not zone.inline_signing:
+                    findings.append(
+                        AuditFinding(
+                            check_id=f"bind.zone.{zone_name}.inline_signing",
+                            category="bind",
+                            severity="warn",
+                            server=server_name,
+                            title=f"DNSSEC + DDNS zone '{zone_name}' lacks inline-signing yes",
+                            detail=(
+                                "BIND9 requires `inline-signing yes;` for dnssec-policy "
+                                "alongside dynamic DDNS updates."
+                            ),
+                        )
+                    )
+
             if not zone.file:
                 findings.append(
                     AuditFinding(
@@ -444,15 +494,29 @@ def _audit_bind_server(
                             )
                         )
 
-                    # Check for conflicting A records and out-of-subnet IPs.
+                    # Check for conflicting A records, legacy inline DNSKEYs, and out-of-subnet IPs.
+                    if zone.dnssec_policy and any(r.rtype == "DNSKEY" for r in parsed_zone.records):
+                        findings.append(
+                            AuditFinding(
+                                check_id=f"bind.zonefile.{zone_name}.legacy_dnskey",
+                                category="bind",
+                                severity="info",
+                                server=server_name,
+                                title=f"Raw zone '{zone_name}' contains inline DNSKEY record(s)",
+                                detail=(
+                                    "Zone uses `dnssec-policy`; verify whether hardcoded DNSKEY "
+                                    "records are retired legacy artifacts."
+                                ),
+                            )
+                        )
                     a_by_fqdn: dict[str, set[str]] = defaultdict(set)
                     for rec in parsed_zone.records:
                         if rec.rtype == "A":
                             a_by_fqdn[rec.fqdn].add(rec.rdata.strip())
-                            if target_net is not None:
+                            if allowed_nets:
                                 try:
                                     addr = ipaddress.ip_address(rec.rdata.strip())
-                                    if addr not in target_net:
+                                    if not any(addr in net for net in allowed_nets):
                                         findings.append(
                                             AuditFinding(
                                                 check_id=f"bind.zonefile.{zone_name}.subnet",
@@ -1062,6 +1126,63 @@ def _run_live_checks(
                                     detail=detail,
                                 )
                             )
+                        if z.dnssec_policy and z.dnssec_policy != "insecure":
+                            key_dir = z.key_directory or named_cfg.directory
+                            k_pattern = (
+                                f"{shlex.quote(key_dir)}/K{shlex.quote(zone_name)}.+*.private"
+                            )
+                            k_res = transport.run(f"ls -1 {k_pattern}", sudo=True)
+                            if k_res.returncode == 0 and k_res.stdout.strip():
+                                key_count = len(k_res.stdout.strip().splitlines())
+                                findings.append(
+                                    AuditFinding(
+                                        check_id=f"live.bind.dnssec_keys.{zone_name}",
+                                        category="bind",
+                                        severity="pass",
+                                        server=server_name,
+                                        title=(
+                                            f"Live DNSSEC private key(s) present for '{zone_name}'"
+                                        ),
+                                        detail=f"Found {key_count} private key(s) in {key_dir}.",
+                                    )
+                                )
+                            else:
+                                findings.append(
+                                    AuditFinding(
+                                        check_id=f"live.bind.dnssec_keys.{zone_name}",
+                                        category="bind",
+                                        severity="fail",
+                                        server=server_name,
+                                        title=f"Missing DNSSEC private key(s) for '{zone_name}'",
+                                        detail=f"Expected K{zone_name}.+*.private in {key_dir}.",
+                                    )
+                                )
+                            dk_res = transport.run(
+                                f"dig @127.0.0.1 {shlex.quote(zone_name)} DNSKEY "
+                                "+short +time=2 +tries=1"
+                            )
+                            if dk_res.returncode == 0 and dk_res.stdout.strip():
+                                findings.append(
+                                    AuditFinding(
+                                        check_id=f"live.bind.dnskey.{zone_name}",
+                                        category="bind",
+                                        severity="pass",
+                                        server=server_name,
+                                        title=f"Live DNSKEY served for '{zone_name}'",
+                                        detail="Authoritative DNSKEY response received.",
+                                    )
+                                )
+                            else:
+                                findings.append(
+                                    AuditFinding(
+                                        check_id=f"live.bind.dnskey.{zone_name}",
+                                        category="bind",
+                                        severity="warn",
+                                        server=server_name,
+                                        title=f"No live DNSKEY served for '{zone_name}'",
+                                        detail="Ensure `named` signed the zone cleanly.",
+                                    )
+                                )
 
             # 3. dhcpd -t
             dt_cmd = f"dhcpd -t -cf {shlex.quote(server_cfg.paths.dhcpd_conf)}"
@@ -1356,6 +1477,10 @@ def audit_workspace(
                 drifts.append(
                     f"ddns_zones ({config.network.ddns_zones} vs {inv.network.ddns_zones})"
                 )
+            if inv.network.extra_zones != config.network.extra_zones:
+                n_cfg = len(config.network.extra_zones)
+                n_inv = len(inv.network.extra_zones)
+                drifts.append(f"extra_zones ({n_cfg} vs {n_inv})")
             if drifts:
                 report.findings.append(
                     AuditFinding(

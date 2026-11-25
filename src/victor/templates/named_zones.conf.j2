@@ -17,6 +17,15 @@ zone "{{ zone.name }}" IN {
     allow-update { 127.0.0.1; {{ primary_ip }}; };
 {% endif %}
 {% endif %}
+{% if zone.key_directory %}
+    key-directory "{{ zone.key_directory }}";
+{% endif %}
+{% if zone.dnssec_policy %}
+    dnssec-policy "{{ zone.dnssec_policy }}";
+{% endif %}
+{% if zone.inline_signing %}
+    inline-signing yes;
+{% endif %}
 {% else %}
     type slave;
     file "slave/{{ zone.filename }}";

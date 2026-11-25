@@ -10,8 +10,8 @@ options {
     dnssec-validation auto;
     listen-on { {{ listen_on_addrs }}; };
     listen-on-v6 { none; };
-    allow-query { localhost; {{ subnet_cidr }}; };
-    allow-recursion { localhost; {{ subnet_cidr }}; };
+    allow-query { localhost; {% for cidr in allowed_query_cidrs %}{{ cidr }}; {% endfor %}};
+    allow-recursion { localhost; {% for cidr in allowed_query_cidrs %}{{ cidr }}; {% endfor %}};
 {% if role == "primary" and secondary_ips %}
     allow-transfer { {% for ip in secondary_ips %}{{ ip }}; {% endfor %}};
     also-notify { {% for ip in secondary_ips %}{{ ip }}; {% endfor %}};
@@ -19,5 +19,15 @@ options {
     allow-transfer { none; };
 {% endif %}
 };
+{% if role == "primary" and dnssec_policies %}
+
+{% for pol_name, pol in dnssec_policies.items() %}
+dnssec-policy "{{ pol_name }}" {
+{% for stmt in pol.statements %}
+    {{ stmt }}
+{% endfor %}
+};
+{% endfor %}
+{% endif %}
 
 include "{{ zones_include_path }}";

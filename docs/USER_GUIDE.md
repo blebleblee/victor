@@ -68,7 +68,7 @@ zypper install victor
 
 (`victor init` creates `.gitignore`, `victor.example.yaml`, `victor.yaml`, `snapshots/`, `inventory/`, and `generated/`.)
 
-Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP. To accept an unknown host key on first connect (not recommended for production), set `strict_host_key_checking: false` under the server entry; otherwise populate `~/.ssh/known_hosts` with `ssh-keyscan` first. Each server also supports `command_timeout` (default `60` seconds), an inactivity (quiet-time) limit applied to SSH command and SFTP channel reads.
+Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, optional `extra_zones` (separate zones for hypervisors/labs such as `vmhost.lab.example.home` with routed VM `subnets` that Victor uses for host validation, BIND ACLs, auto-generated parent `NS` delegations, and `/24` reverse PTR zones), and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP. To accept an unknown host key on first connect (not recommended for production), set `strict_host_key_checking: false` under the server entry; otherwise populate `~/.ssh/known_hosts` with `ssh-keyscan` first. Each server also supports `command_timeout` (default `60` seconds), an inactivity (quiet-time) limit applied to SSH command and SFTP channel reads.
 
 Verify dependencies and SSH connectivity:
 
@@ -84,6 +84,12 @@ Pull a safe snapshot from both servers (Victor automatically runs `rndc freeze`/
 
 ```bash
 victor pull --commit
+```
+
+To back up DNSSEC signing keys (`K*.private`, `K*.key`, `K*.state`, `dsset-*`), TSIG keys, and `/etc/rndc.key` **outside** your Git workspace (`chmod 0700`/`0600`, defaulting to `~/.local/share/victor/key-backups/<project>/`), run:
+
+```bash
+victor backup-keys
 ```
 
 By default `victor pull` exits non-zero without advancing `snapshots/LATEST` (or committing) if any server fails completely; pass `--allow-partial` to accept and advance `LATEST` for a partial multi-server pull when at least one server succeeds.
@@ -153,13 +159,13 @@ Commit `inventory/*.yaml` changes to Git and push to your Gitea remote.
 
 ## 6. Build, Validate & Deploy Safely
 
-Generate deterministic primary and secondary configs (`named.conf`, `/etc/named.d/victor-zones.conf`, `main`, `lab`, and `/24` reverse PTR zones, and `dhcpd.conf`):
+Generate deterministic primary and secondary configs (`named.conf` including any `dnssec-policy` blocks, `/etc/named.d/victor-zones.conf` with per-zone `dnssec-policy`/`key-directory`/`inline-signing`, `main`, `lab`, `extra_zones`, and `/24` reverse PTR zones, and `dhcpd.conf`):
 
 ```bash
 victor build
 ```
 
-Preview diffs against the live servers, then deploy with automatic backup, pre-flight validation, `rndc freeze/thaw`, smoke tests, and auto-rollback:
+Preview diffs against the live servers, then deploy with automatic backup (including on-host primary key backups to `<backup_dir>/keys/`), pre-flight validation, `rndc freeze/thaw` (BIND9 re-signs `inline-signing` zones automatically on thaw/reload), smoke tests, and auto-rollback:
 
 ```bash
 victor deploy --dry-run

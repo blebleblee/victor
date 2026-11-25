@@ -51,9 +51,11 @@ def _validate_candidate_ip(
     mode: HostMode = "reserved",
     exclude_host: HostEntry | None = None,
 ) -> list[str]:
-    subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
-    if ip not in subnet:
-        raise HostOperationError(f"IP {ip} lies outside subnet {inventory.network.subnet_cidr}.")
+    allowed_nets = inventory.network.allowed_host_networks()
+    matched_net = next((net for net in allowed_nets if ip in net), None)
+    if matched_net is None:
+        allowed_str = ", ".join(str(n) for n in allowed_nets)
+        raise HostOperationError(f"IP {ip} lies outside subnet(s) {allowed_str}.")
 
     warnings: list[str] = []
     if mode in ("static", "reserved"):
@@ -71,7 +73,7 @@ def _validate_candidate_ip(
                 f"IP {ip} is already assigned to '{other.hostname}' ({other.zone})."
             )
 
-    if ip == subnet.network_address or ip == subnet.broadcast_address:
+    if ip == matched_net.network_address or ip == matched_net.broadcast_address:
         raise HostOperationError(f"IP {ip} is a network/broadcast address.")
     if inventory.network.gateway == ip or ip in inventory.network.dns_servers:
         warnings.append(f"IP {ip} matches configured gateway/DNS server address.")

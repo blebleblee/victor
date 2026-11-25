@@ -46,7 +46,7 @@ from victor.inventory import (
     load_inventory,
     save_inventory,
 )
-from victor.pull import pull_snapshots
+from victor.pull import backup_dnssec_keys, pull_snapshots
 from victor.transport import ParamikoTransport
 
 app = typer.Typer(
@@ -327,6 +327,51 @@ def pull(
             console.print(f"[red]Git commit error:[/red] {exc}")
             raise typer.Exit(code=1) from exc
         console.print(f"[green]Committed[/green] snapshot {manifest.snapshot_id} to Git.")
+
+
+@app.command("backup-keys")
+def backup_keys_cmd(
+    config: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to victor.yaml."),
+    ] = Path("victor.yaml"),
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Off-Git key backup dir (default ~/.local/share/victor/key-backups/<project>).",
+        ),
+    ] = None,
+    server: Annotated[
+        str | None,
+        typer.Option("--server", "-s", help="Back up keys from a single named server."),
+    ] = None,
+) -> None:
+    """Safely back up DNSSEC and TSIG/rndc key files outside the Git repository."""
+    cfg_path = config.resolve()
+    try:
+        cfg = load_config(cfg_path)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]Config error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if server is not None and server not in cfg.servers:
+        available = ", ".join(sorted(cfg.servers))
+        console.print(f"[red]Unknown server '{server}'.[/red] Configured: {available}")
+        raise typer.Exit(code=1)
+
+    res = backup_dnssec_keys(
+        cfg,
+        base_dir=cfg_path.parent,
+        output_dir=output,
+        server_filter=server,
+    )
+    console.print(
+        f"[green]Backed up[/green] {res.files_saved} key/secret file(s) to {res.backup_dir}"
+    )
+    for warn in res.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {warn}")
 
 
 _SEVERITY_STYLES: dict[Severity, str] = {
@@ -729,7 +774,8 @@ def host_add(
     ] = None,
     room: Annotated[str | None, typer.Option("--room", "-r", help="Target room ID.")] = None,
     zone: Annotated[
-        ZoneKind | None, typer.Option("--zone", "-z", help="DNS zone (main or lab).")
+        ZoneKind | None,
+        typer.Option("--zone", "-z", help="DNS zone (main, lab, or extra zone domain)."),
     ] = None,
     mode: Annotated[
         HostMode, typer.Option("--mode", help="Host mode (reserved, static, dynamic).")

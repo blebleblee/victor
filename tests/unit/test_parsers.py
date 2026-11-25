@@ -187,3 +187,34 @@ def test_parse_dhcpd_conf_and_leases() -> None:
     assert leases["192.168.0.120"].binding_state == "free"
     assert leases["192.168.0.120"].client_hostname == "phone"
     assert normalize_mac("A-B-C-D-E-F") == "0a:0b:0c:0d:0e:0f"
+
+
+def test_parse_named_conf_dnssec_policy_and_zone_options() -> None:
+    conf = """
+    dnssec-policy "example-no-rotate" {
+        keys {
+            ksk key-directory lifetime unlimited algorithm ecdsap256sha256;
+            zsk key-directory lifetime unlimited algorithm ecdsap256sha256;
+        };
+        nsec3param;
+    };
+    options {
+        directory "/var/lib/named";
+    };
+    zone "example.home" IN {
+        type master;
+        file "master/example.home.zone";
+        dnssec-policy "example-no-rotate";
+        key-directory "/var/lib/named";
+        inline-signing yes;
+    };
+    """
+    parsed = parse_named_conf(conf)
+    assert "example-no-rotate" in parsed.dnssec_policies
+    assert any(
+        "ecdsap256sha256" in s for s in parsed.dnssec_policies["example-no-rotate"].statements
+    )
+    z = parsed.zones["example.home"]
+    assert z.dnssec_policy == "example-no-rotate"
+    assert z.key_directory == "/var/lib/named"
+    assert z.inline_signing is True

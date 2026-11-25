@@ -70,6 +70,15 @@ class PullManifest(BaseModel):
     servers: dict[str, ServerSnapshot] = Field(default_factory=dict)
 
 
+class KeyBackupResult(BaseModel):
+    """Result of backing up DNSSEC and TSIG secrets outside the Git repository."""
+
+    backup_id: str
+    backup_dir: Path
+    files_saved: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
 def _should_skip_remote_file(remote_path: str) -> bool:
     name = posixpath.basename(remote_path)
     if name in SKIP_FILENAMES or "tsig" in name.lower():
@@ -380,3 +389,83 @@ def pull_snapshots(
     if (not has_failure and manifest.servers) or (allow_partial and has_success):
         (snapshots_base / "LATEST").write_text(f"{timestamp}\n", encoding="utf-8")
     return manifest
+
+
+def _is_secret_key_path(remote_path: str) -> bool:
+    name = posixpath.basename(remote_path)
+    if name in SKIP_FILENAMES or "tsig" in name.lower():
+        return True
+    if name.startswith("K") and remote_path.endswith((".private", ".key", ".state")):
+        return True
+    if name.startswith("dsset-"):
+        return True
+    return remote_path.endswith((".key", ".pem", ".private"))
+
+
+def backup_dnssec_keys(
+    config: VictorConfig,
+    *,
+    base_dir: Path,
+    output_dir: Path | None = None,
+    server_filter: str | None = None,
+    transport_factory: TransportFactory | None = None,
+    now: datetime | None = None,
+) -> KeyBackupResult:
+    """Back up DNSSEC private/state keys and TSIG/rndc keys outside Git (`chmod 0700/0600`)."""
+    factory: TransportFactory = transport_factory or ParamikoTransport
+    timestamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    root_dir = (
+        output_dir
+        if output_dir is not None
+        else Path.home() / ".local" / "share" / "victor" / "key-backups" / base_dir.resolve().name
+    )
+    backup_dir = root_dir / timestamp
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir.chmod(0o700)
+
+    res = KeyBackupResult(backup_id=timestamp, backup_dir=backup_dir)
+    if backup_dir.resolve().is_relative_to(base_dir.resolve()):
+        res.warnings.append(
+            f"Backup directory {backup_dir} is inside workspace {base_dir}; "
+            "do NOT commit private keys to Git."
+        )
+
+    targets = (
+        {server_filter: config.servers[server_filter]}
+        if server_filter is not None
+        else config.servers
+    )
+    for srv_name, srv_cfg in targets.items():
+        tr: RemoteTransport | None = None
+        try:
+            tr = factory(srv_cfg)
+            candidates = [
+                "/etc/rndc.key",
+                *tr.list_files_recursive(srv_cfg.paths.named_include_dir),
+                *tr.list_files_recursive(srv_cfg.paths.named_data_dir),
+            ]
+            seen: set[str] = set()
+            for remote_path in candidates:
+                if remote_path in seen or not _is_secret_key_path(remote_path):
+                    continue
+                seen.add(remote_path)
+                try:
+                    if not tr.file_exists(remote_path):
+                        continue
+                    data = tr.read_bytes(remote_path)
+                except (OSError, paramiko.SSHException) as exc:
+                    res.warnings.append(f"[{srv_name}] Could not read {remote_path}: {exc}")
+                    continue
+                dest = backup_dir / srv_name / remote_path.lstrip("/")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+                dest.chmod(0o600)
+                res.files_saved += 1
+        except (OSError, paramiko.SSHException) as exc:
+            res.warnings.append(f"[{srv_name}] Key backup error: {exc}")
+        finally:
+            if tr is not None:
+                with contextlib.suppress(OSError, paramiko.SSHException):
+                    tr.close()
+
+    return res
