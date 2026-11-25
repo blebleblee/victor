@@ -12,8 +12,9 @@ All notable changes to Victor are documented in this file.
   - Qualified imported `primary_ns`, `admin_email`, and apex `nameservers` (plus inherited zone metadata in `victor build`) to trailing-dot FQDNs so relative names never leak across `lab`, `extra_zones`, or reverse zones.
   - Preserved cross-zone shared-IP `A` records as `ZoneExtraRecord` entries with a warning instead of silently dropping them, and surfaced zone-parser warnings and view-collision warnings during import.
 - **DNSSEC audit & extra-zone IP allocation (`src/victor/audit_bind.py`, `src/victor/allocator.py`, `src/victor/hosts.py`, `src/victor/inventory.py`, `src/victor/config.py`, `src/victor/cli.py`):**
-  - Updated DNSSEC audit rules to recognize built-in `dnssec-policy "none"`, treat `allow-update { none; };` as static rather than dynamic, and check `inline-signing yes;` on static non-`none` zones rather than dynamic DDNS zones.
+  - Updated DNSSEC audit rules to recognize built-in `dnssec-policy "none"`, treat `allow-update { none; };` as static rather than dynamic, check `inline-signing yes;` on static non-`none` zones rather than dynamic DDNS zones, and trigger `legacy_dnskey` on skipped legacy key zone `$INCLUDE` files.
   - Wired extra-zone routed subnets, `victor room add --zone <extra>` zone preservation/bounds, and `victor.yaml` server IPv4 reservations into host allocation, room summaries, and CLI commands.
+  - Omitted ISC DHCP `failover peer` declarations during `victor build` when no dynamic DHCP pools are configured (satisfying `dhcpd -t` sanity checks).
 
 ## [0.2.0] - 2026-11-25
 

@@ -8,10 +8,10 @@ A DevOps-first CLI tool for managing a dual-server homelab running **BIND9 (`nam
 
 - **`victor doctor`**: Check local dependencies (`git`, `ssh`, `docker`, `nmap`) and test SSH connectivity (`--config`, strict `known_hosts` by default unless `strict_host_key_checking: false`).
 - **`victor init`**: Initialize a GitOps workspace (`victor.yaml`, `.gitignore`, `victor.example.yaml`, `snapshots/`, `inventory/`, `generated/`).
-- **`victor pull`**: Pull live `named` and `dhcpd` configs (following `dhcpd.conf` `include` files), leases, and `ip neigh` tables cleanly (`rndc freeze/thaw` safe, key/DNSSEC `.private`/`.state`/`.jbk`/`.signed` files skipped, inline secrets scrubbed).
+- **`victor pull`**: Pull live `named` and `dhcpd` configs (following `named.conf`, `dhcpd.conf`, and zone `$INCLUDE` files), leases, and `ip neigh` tables cleanly (`rndc freeze/thaw` safe, key/DNSSEC `.key`/`.private`/`.state`/`.jbk`/`.signed` files skipped including legacy `K*.key` includes, inline secrets scrubbed on config files).
 - **`victor backup-keys`**: Back up DNSSEC keys (`K*.private`, `K*.key`, `K*.state`, `dsset-*`), TSIG keys, and `/etc/rndc.key` safely outside Git (`chmod 0700`/`0600`).
-- **`victor audit`**: Validate BIND9/AdGuard wiring, `dnssec-policy`/`inline-signing`, zone files, `extra_zones`, DHCP failover parity, reservation parity, inventory drift, and optional `--live` server checks (`dig DNSKEY`, private keys, SOA sync).
-- **`victor import`**: Bootstrap or `--merge` pulled configs into schema-validated `inventory/*.yaml` (`network.yaml`, `rooms.yaml`, `hosts.yaml`).
+- **`victor audit`**: Validate BIND9/AdGuard wiring, `dnssec-policy`/`inline-signing`, split-view collisions (`bind.views.duplicate_zones`), zone files/includes (`legacy_dnskey`), `extra_zones`, DHCP failover parity, reservation parity, inventory drift, and optional `--live` server checks (`dig DNSKEY`, private keys, SOA sync).
+- **`victor import`**: Bootstrap or `--merge` pulled configs into schema-validated `inventory/*.yaml` (`network.yaml`, `rooms.yaml`, `hosts.yaml`); refuses on missing zone `$INCLUDE` files unless `--allow-missing-includes` is passed.
 - **`victor room` / `victor host`**: Soft per-room `/23` IP block allocator, overlap detection, overflow warnings, routed VM host placement in `extra_zones`, and safe host lifecycle (`pending` -> `active` -> `offline` -> `retired`).
 - **`victor discover`**: Reconcile `dhcpd.leases`, `ip neigh`, and optional `nmap -sn` scans without ever auto-deleting offline hosts.
 - **`victor build`**: Render deterministic primary & secondary BIND9 (including `dnssec-policy`, auto parent `NS` delegations, multi-zone `/24` PTRs) and ISC DHCP configs with DDNS `DHCID` preservation and local/Docker validation.

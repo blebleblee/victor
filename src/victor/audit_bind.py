@@ -12,7 +12,7 @@ from victor.audit_models import (
     expected_zones,
     is_expected_skipped_include,
 )
-from victor.config import ServerConfig, VictorConfig
+from victor.config import ServerConfig, VictorConfig, is_secret_key_path
 from victor.parsers.bind import (
     BindZoneConfig,
     NamedConfig,
@@ -346,18 +346,29 @@ def _audit_primary_zone_file(
             )
         )
 
-    if zone.dnssec_policy and any(r.rtype == "DNSKEY" for r in parsed_zone.records):
+    has_inline_dnskey = any(r.rtype == "DNSKEY" for r in parsed_zone.records)
+    legacy_key_includes = [inc for inc in parsed_zone.missing_includes if is_secret_key_path(inc)]
+    if legacy_key_includes or (zone.dnssec_policy and has_inline_dnskey):
+        if legacy_key_includes and not (zone.dnssec_policy and has_inline_dnskey):
+            title = f"Zone '{zone_name}' references skipped legacy key $INCLUDE(s)"
+            detail = (
+                f"Skipped key include(s): {', '.join(legacy_key_includes)}. "
+                "Migrate manual DNSKEY/K*.key includes to BIND9 `dnssec-policy`."
+            )
+        else:
+            title = f"Raw zone '{zone_name}' contains inline DNSKEY record(s)"
+            detail = (
+                "Zone uses `dnssec-policy`; verify whether hardcoded DNSKEY "
+                "records are retired legacy artifacts."
+            )
         findings.append(
             AuditFinding(
                 check_id=f"bind.zonefile.{zone_name}.legacy_dnskey",
                 category="bind",
                 severity="info",
                 server=server_name,
-                title=f"Raw zone '{zone_name}' contains inline DNSKEY record(s)",
-                detail=(
-                    "Zone uses `dnssec-policy`; verify whether hardcoded DNSKEY "
-                    "records are retired legacy artifacts."
-                ),
+                title=title,
+                detail=detail,
             )
         )
 

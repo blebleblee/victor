@@ -456,7 +456,8 @@ def test_audit_dnssec_and_extra_hypervisor_zones(tmp_path: Path) -> None:
         "primary",
         "/var/lib/named/master/home.arpa.zone",
         "$TTL 1D\n@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )\n"
-        "  IN NS ns1.home.arpa.\n$GENERATE 10-12 host-$ A 192.168.0.$\n",
+        '  IN NS ns1.home.arpa.\n$INCLUDE "Khome.arpa.+013+12345.key"\n'
+        "$GENERATE 10-12 host-$ A 192.168.0.$\n",
     )
     bad_report = audit_workspace(
         cfg,
@@ -472,6 +473,7 @@ def test_audit_dnssec_and_extra_hypervisor_zones(tmp_path: Path) -> None:
     assert bad_by_id["bind.zone.lab.home.arpa.ddns"].severity == "warn"
     assert bad_by_id["bind.zone.lab.home.arpa.dnssec_policy"].severity == "pass"
     assert "bind.zone.lab.home.arpa.inline_signing" not in bad_by_id
+    assert bad_by_id["bind.zonefile.home.arpa.legacy_dnskey"].severity == "info"
     assert bad_by_id["bind.zonefile.home.arpa.warnings"].severity == "warn"
     assert bad_by_id["live.bind.dnssec_keys.home.arpa"].severity == "fail"
 

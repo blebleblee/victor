@@ -556,3 +556,30 @@ def test_build_marks_unvalidated_when_skipped_and_scopes_reverse_ddns(
     assert any("marked unvalidated" in w for w in manifest.warnings)
     assert "0.168.192.in-addr.arpa" in manifest.ddns_zones
     assert "50.168.192.in-addr.arpa" not in manifest.ddns_zones
+
+
+def test_build_omits_failover_peer_when_no_dynamic_pools(tmp_path: Path) -> None:
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            gateway=ipaddress.IPv4Address("192.168.0.1"),
+            dhcp=DhcpServiceSettings(dynamic_pools=[]),
+        ),
+        hosts=[
+            HostEntry(
+                hostname="nas",
+                zone="main",
+                ip=ipaddress.IPv4Address("192.168.0.10"),
+                mac="aa:bb:cc:dd:ee:10",
+                mode="reserved",
+                status="active",
+            )
+        ],
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    manifest = build_configs(_config(), base_dir=tmp_path, validate=False)
+    assert any("omitted ISC DHCP failover peer" in w for w in manifest.warnings)
+    pri_dhcp = parse_dhcpd_conf(
+        (tmp_path / "generated" / "primary" / "etc" / "dhcpd.conf").read_text(encoding="utf-8")
+    )
+    assert not pri_dhcp.failover_peers

@@ -1222,7 +1222,12 @@ def build_configs(
         reserved_hosts.sort(key=lambda item: (ipaddress.IPv4Address(item.ip), item.dhcp_name))
 
         ddns_zone_names = [z.name for z in all_zones if z.ddns_enabled]
-        failover_enabled = bool(secondaries)
+        failover_enabled = bool(secondaries) and bool(inventory.network.dhcp.dynamic_pools)
+        if bool(secondaries) and not inventory.network.dhcp.dynamic_pools:
+            manifest.warnings.append(
+                "No dynamic DHCP pools configured; omitted ISC DHCP failover peer declaration "
+                "(dhcpd requires at least one pool per failover peer)."
+            )
         allowed_query_cidrs = [str(net) for net in inventory.network.allowed_host_networks()]
 
         for idx, (srv_name, srv_cfg) in enumerate(server_items):

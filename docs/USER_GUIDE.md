@@ -80,7 +80,7 @@ victor doctor --config victor.yaml
 
 ## 3. Pull Live Configs & Audit Current Wiring
 
-Pull a safe snapshot from both servers (Victor automatically runs `rndc freeze`/`thaw` around primary DDNS zones, follows `dhcpd.conf` `include` files, skips `.jnl`/`.key`/`.private`/`.state`/`.jbk`/`.signed`/`*tsig*` files, and scrubs inline `secret ...;` values). Connecting as a non-root user with `use_sudo: false` will fail with pull errors/warnings on root-only paths rather than silently treating them as missing:
+Pull a safe snapshot from both servers (Victor automatically runs `rndc freeze`/`thaw` around primary DDNS zones; follows `named.conf`, `dhcpd.conf`, and zone `$INCLUDE` files; skips `.jnl`/`.key`/`.private`/`.state`/`.jbk`/`.signed`/`*tsig*` artifacts including legacy `K*.key` zone includes; exempts declared zone files and zone `$INCLUDE` files from secret scrubbing while scrubbing inline `secret ...;` values everywhere else). Connecting as a non-root user with `use_sudo: false` will fail with pull errors/warnings on root-only paths rather than silently treating them as missing:
 
 ```bash
 victor pull --commit
@@ -101,7 +101,7 @@ victor audit
 victor audit --live
 ```
 
-Review any `FAIL` or `WARN` items (such as AdGuard forwarder port mismatches, secondary `dhcpd.conf` `mclt`/`split` bugs, `victor.yaml` vs `inventory/network.yaml` drift, or reservation drift between primary and secondary).
+Review any `FAIL` or `WARN` items (such as AdGuard forwarder port mismatches, secondary `dhcpd.conf` `mclt`/`split` bugs, split-horizon duplicate zones across BIND9 `view` blocks via `bind.views.duplicate_zones`, `victor.yaml` vs `inventory/network.yaml` drift, or reservation drift between primary and secondary).
 
 ---
 
@@ -112,6 +112,8 @@ Import your existing static DHCP reservations, DNS `A`/`CNAME`/extra records, dy
 ```bash
 victor import
 ```
+
+> **Zone `$INCLUDE` & split-view notes:** `victor import` refuses to import a zone whose `$INCLUDE` files are missing from the snapshot (for legacy `K*.key` includes skipped by `victor pull`, inspect `bind.zonefile.<zone>.legacy_dnskey` in `victor audit` and migrate to `dnssec-policy`, or pass `--allow-missing-includes` to import anyway). Victor also models one view per zone: if `named.conf` declares the same zone in multiple `view` blocks, `victor import` uses the first view declaration and emits a warning.
 
 > Active `DHCID` dynamic DDNS lease records are intentionally excluded from `inventory/hosts.yaml` and preserved dynamically per [ADR 0002](adr/0002-bind9-ddns-freeze-thaw.md).
 
