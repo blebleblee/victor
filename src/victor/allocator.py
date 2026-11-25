@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from victor.inventory import Inventory, RoomDef, ZoneKind
@@ -58,16 +59,21 @@ class AllocationResult:
     warning: str | None = None
 
 
-def occupied_ips(inventory: Inventory) -> set[ipaddress.IPv4Address]:
+def occupied_ips(
+    inventory: Inventory,
+    *,
+    reserved_ips: Iterable[ipaddress.IPv4Address] | None = None,
+) -> set[ipaddress.IPv4Address]:
     """Return every IP address currently unavailable for assignment."""
-    subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
-    taken: set[ipaddress.IPv4Address] = {
-        subnet.network_address,
-        subnet.broadcast_address,
-    }
+    taken: set[ipaddress.IPv4Address] = set()
+    for net in inventory.network.allowed_host_networks():
+        taken.add(net.network_address)
+        taken.add(net.broadcast_address)
     if inventory.network.gateway is not None:
         taken.add(inventory.network.gateway)
     taken.update(inventory.network.dns_servers)
+    if reserved_ips is not None:
+        taken.update(reserved_ips)
 
     for pool in inventory.network.dhcp.dynamic_pools:
         for ip_int in range(int(pool.start), int(pool.end) + 1):
@@ -104,9 +110,13 @@ def detect_room_overlaps(inventory: Inventory) -> list[tuple[str, str, str]]:
     return overlaps
 
 
-def compute_room_utilization(inventory: Inventory) -> list[RoomUtilization]:
+def compute_room_utilization(
+    inventory: Inventory,
+    *,
+    reserved_ips: Iterable[ipaddress.IPv4Address] | None = None,
+) -> list[RoomUtilization]:
     """Compute per-room capacity, used, free, and overflow counts."""
-    taken = occupied_ips(inventory)
+    taken = occupied_ips(inventory, reserved_ips=reserved_ips)
     stats: list[RoomUtilization] = []
     ordered = sorted(inventory.rooms.items(), key=lambda item: (int(item[1].start_ip), item[0]))
 
@@ -142,30 +152,46 @@ def compute_room_utilization(inventory: Inventory) -> list[RoomUtilization]:
     return stats
 
 
-def compute_subnet_summary(inventory: Inventory) -> SubnetSummary:
+def compute_subnet_summary(
+    inventory: Inventory,
+    *,
+    reserved_ips: Iterable[ipaddress.IPv4Address] | None = None,
+) -> SubnetSummary:
     """Compute overall `/23` IP address accounting."""
     subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
     usable = max(0, subnet.num_addresses - 2)
-    taken = occupied_ips(inventory)
+    taken = occupied_ips(inventory, reserved_ips=reserved_ips)
 
     pool_ips: set[ipaddress.IPv4Address] = set()
     for pool in inventory.network.dhcp.dynamic_pools:
         for ip_int in range(int(pool.start), int(pool.end) + 1):
-            pool_ips.add(ipaddress.IPv4Address(ip_int))
+            addr = ipaddress.IPv4Address(ip_int)
+            if addr in subnet:
+                pool_ips.add(addr)
 
-    host_ips = {h.ip for h in inventory.hosts if h.status != "retired" and h.ip is not None}
+    host_ips = {
+        h.ip
+        for h in inventory.hosts
+        if h.status != "retired" and h.ip is not None and h.ip in subnet
+    }
     infra_ips: set[ipaddress.IPv4Address] = set()
-    if inventory.network.gateway is not None:
+    if inventory.network.gateway is not None and inventory.network.gateway in subnet:
         infra_ips.add(inventory.network.gateway)
-    infra_ips.update(inventory.network.dns_servers)
+    infra_ips.update(ip for ip in inventory.network.dns_servers if ip in subnet)
+    if reserved_ips is not None:
+        infra_ips.update(ip for ip in reserved_ips if ip in subnet)
     infra_only = infra_ips - host_ips - pool_ips
 
     room_ips: set[ipaddress.IPv4Address] = set()
     for room in inventory.rooms.values():
         for ip_int in range(int(room.start_ip), int(room.end_ip) + 1):
-            room_ips.add(ipaddress.IPv4Address(ip_int))
+            addr = ipaddress.IPv4Address(ip_int)
+            if addr in subnet:
+                room_ips.add(addr)
 
-    usable_taken = len(taken - {subnet.network_address, subnet.broadcast_address})
+    usable_taken = len(
+        {ip for ip in taken if ip in subnet} - {subnet.network_address, subnet.broadcast_address}
+    )
     return SubnetSummary(
         subnet_cidr=inventory.network.subnet_cidr,
         usable_ips=usable,
@@ -177,19 +203,47 @@ def compute_subnet_summary(inventory: Inventory) -> SubnetSummary:
     )
 
 
+def _find_free_in_networks(
+    networks: list[ipaddress.IPv4Network],
+    *,
+    taken: set[ipaddress.IPv4Address],
+    room_claimed: set[int],
+) -> ipaddress.IPv4Address | None:
+    for prefer_unclaimed in (True, False):
+        for net in networks:
+            first_usable = int(net.network_address) + 1
+            last_usable = int(net.broadcast_address) - 1
+            for ip_int in range(first_usable, last_usable + 1):
+                if prefer_unclaimed and ip_int in room_claimed:
+                    continue
+                candidate = ipaddress.IPv4Address(ip_int)
+                if candidate not in taken:
+                    return candidate
+    return None
+
+
 def suggest_next_ip(
     inventory: Inventory,
     *,
     room_id: str | None = None,
+    zone: ZoneKind | None = None,
     allow_overflow: bool | None = None,
+    reserved_ips: Iterable[ipaddress.IPv4Address] | None = None,
 ) -> AllocationResult:
-    """Pick the next available IP inside `room_id`, falling back to `/23` overflow if allowed."""
-    subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
-    taken = occupied_ips(inventory)
+    """Pick the next available IP inside `room_id`, or zone subnet space if outside rooms."""
+    taken = occupied_ips(inventory, reserved_ips=reserved_ips)
 
     room_claimed: set[int] = set()
     for r in inventory.rooms.values():
         room_claimed.update(range(int(r.start_ip), int(r.end_ip) + 1))
+
+    target_zone = zone or (
+        inventory.rooms[room_id].default_zone
+        if room_id is not None and room_id in inventory.rooms
+        else "main"
+    )
+    target_nets = inventory.network.networks_for_zone(target_zone)
+    nets_label = ", ".join(str(net) for net in target_nets)
 
     if room_id is not None:
         if room_id not in inventory.rooms:
@@ -208,35 +262,23 @@ def suggest_next_ip(
             )
 
         # Prefer unallocated subnet space outside other rooms first, then any free usable IP.
-        first_usable = int(subnet.network_address) + 1
-        last_usable = int(subnet.broadcast_address) - 1
-        for prefer_unclaimed in (True, False):
-            for ip_int in range(first_usable, last_usable + 1):
-                if prefer_unclaimed and ip_int in room_claimed:
-                    continue
-                candidate = ipaddress.IPv4Address(ip_int)
-                if candidate not in taken:
-                    return AllocationResult(
-                        ip=candidate,
-                        room=room_id,
-                        overflow=True,
-                        warning=(
-                            f"Room '{room_id}' ({room.start_ip}-{room.end_ip}) is full; "
-                            f"overflowed to {candidate}."
-                        ),
-                    )
-        raise AllocationError(f"No free IP addresses left in {inventory.network.subnet_cidr}.")
+        free_ip = _find_free_in_networks(target_nets, taken=taken, room_claimed=room_claimed)
+        if free_ip is not None:
+            return AllocationResult(
+                ip=free_ip,
+                room=room_id,
+                overflow=True,
+                warning=(
+                    f"Room '{room_id}' ({room.start_ip}-{room.end_ip}) is full; "
+                    f"overflowed to {free_ip}."
+                ),
+            )
+        raise AllocationError(f"No free IP addresses left in {nets_label}.")
 
-    first_usable = int(subnet.network_address) + 1
-    last_usable = int(subnet.broadcast_address) - 1
-    for prefer_unclaimed in (True, False):
-        for ip_int in range(first_usable, last_usable + 1):
-            if prefer_unclaimed and ip_int in room_claimed:
-                continue
-            candidate = ipaddress.IPv4Address(ip_int)
-            if candidate not in taken:
-                return AllocationResult(ip=candidate, room=None, overflow=False)
-    raise AllocationError(f"No free IP addresses left in {inventory.network.subnet_cidr}.")
+    free_ip = _find_free_in_networks(target_nets, taken=taken, room_claimed=room_claimed)
+    if free_ip is not None:
+        return AllocationResult(ip=free_ip, room=None, overflow=False)
+    raise AllocationError(f"No free IP addresses left in {nets_label}.")
 
 
 def add_room(
@@ -249,18 +291,26 @@ def add_room(
     allow_overflow: bool = True,
     default_zone: str = "main",
 ) -> None:
-    """Add a new room block after checking subnet bounds and overlaps."""
+    """Add a new room block after checking subnet bounds, zone validity, and overlaps."""
     clean_id = room_id.strip().lower()
     if clean_id in inventory.rooms:
         raise AllocationError(f"Room '{clean_id}' already exists.")
 
-    subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
-    if start_ip not in subnet or end_ip not in subnet:
+    allowed_nets = inventory.network.allowed_host_networks()
+    if not any(start_ip in net and end_ip in net for net in allowed_nets):
+        allowed_str = ", ".join(str(n) for n in allowed_nets)
         raise AllocationError(
-            f"Room range {start_ip}-{end_ip} lies outside subnet {inventory.network.subnet_cidr}."
+            f"Room range {start_ip}-{end_ip} lies outside configured subnet(s) {allowed_str}."
         )
     if int(start_ip) > int(end_ip):
         raise AllocationError(f"start_ip {start_ip} must be <= end_ip {end_ip}.")
+
+    clean_zone = default_zone.strip().lower().rstrip(".")
+    known_zones = inventory.network.known_zone_keys()
+    if clean_zone not in known_zones:
+        raise AllocationError(
+            f"Unknown zone '{default_zone}'. Configured zones: {', '.join(sorted(known_zones))}."
+        )
 
     for other_id, other in inventory.rooms.items():
         if int(start_ip) <= int(other.end_ip) and int(other.start_ip) <= int(end_ip):
@@ -269,13 +319,12 @@ def add_room(
                 f"'{other_id}' ({other.start_ip}-{other.end_ip})."
             )
 
-    zone_val: ZoneKind = "lab" if default_zone == "lab" else "main"
     inventory.rooms[clean_id] = RoomDef(
         description=description,
         start_ip=start_ip,
         end_ip=end_ip,
         allow_overflow=allow_overflow,
-        default_zone=zone_val,
+        default_zone=clean_zone,
     )
 
 
@@ -291,10 +340,11 @@ def resize_room(
     if clean_id not in inventory.rooms:
         raise AllocationError(f"Unknown room '{clean_id}'.")
 
-    subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
-    if start_ip not in subnet or end_ip not in subnet:
+    allowed_nets = inventory.network.allowed_host_networks()
+    if not any(start_ip in net and end_ip in net for net in allowed_nets):
+        allowed_str = ", ".join(str(n) for n in allowed_nets)
         raise AllocationError(
-            f"Room range {start_ip}-{end_ip} lies outside subnet {inventory.network.subnet_cidr}."
+            f"Room range {start_ip}-{end_ip} lies outside configured subnet(s) {allowed_str}."
         )
     if int(start_ip) > int(end_ip):
         raise AllocationError(f"start_ip {start_ip} must be <= end_ip {end_ip}.")

@@ -214,6 +214,25 @@ def _read_brace_block(tokens: list[_Token], idx: int) -> tuple[list[_Token], int
     return inner, idx
 
 
+def _next_block_stmt(tokens: list[_Token], idx: int) -> tuple[list[_Token], int]:
+    """Read the next semicolon statement inside a block, skipping nested `{ ... }` blocks."""
+    n = len(tokens)
+    while idx < n and tokens[idx].kind in ("semi", "rbrace"):
+        idx += 1
+    if idx >= n:
+        return [], idx
+    if tokens[idx].kind == "lbrace":
+        _, idx = _read_brace_block(tokens, idx)
+        return [], idx
+    stmt, next_idx = _read_stmt(tokens, idx)
+    if next_idx < n and tokens[next_idx].kind == "lbrace":
+        _, next_idx = _read_brace_block(tokens, next_idx)
+        return [], next_idx
+    if next_idx < n and tokens[next_idx].kind == "rbrace":
+        next_idx += 1
+    return stmt, next_idx
+
+
 def _parse_int(value: str) -> int | None:
     try:
         return int(value)
@@ -226,11 +245,7 @@ def _parse_failover_block(name: str, inner: list[_Token]) -> DhcpFailoverPeer:
     i = 0
     n = len(inner)
     while i < n:
-        tok = inner[i]
-        if tok.kind == "semi":
-            i += 1
-            continue
-        stmt, i = _read_stmt(inner, i)
+        stmt, i = _next_block_stmt(inner, i)
         if not stmt:
             continue
         words = [t.value for t in stmt]
@@ -273,10 +288,7 @@ def _parse_host_block(name: str, inner: list[_Token], source_file: str) -> DhcpH
     i = 0
     n = len(inner)
     while i < n:
-        if inner[i].kind == "semi":
-            i += 1
-            continue
-        stmt, i = _read_stmt(inner, i)
+        stmt, i = _next_block_stmt(inner, i)
         if not stmt:
             continue
         words = [t.value for t in stmt if t.kind != "comma"]
@@ -297,10 +309,7 @@ def _parse_pool_block(inner: list[_Token]) -> DhcpPool:
     i = 0
     n = len(inner)
     while i < n:
-        if inner[i].kind == "semi":
-            i += 1
-            continue
-        stmt, i = _read_stmt(inner, i)
+        stmt, i = _next_block_stmt(inner, i)
         if not stmt:
             continue
         words = [t.value for t in stmt]
@@ -322,10 +331,7 @@ def _parse_zone_update_block(zone_name: str, inner: list[_Token]) -> DhcpZoneUpd
     i = 0
     n = len(inner)
     while i < n:
-        if inner[i].kind == "semi":
-            i += 1
-            continue
-        stmt, i = _read_stmt(inner, i)
+        stmt, i = _next_block_stmt(inner, i)
         if not stmt:
             continue
         words = [t.value for t in stmt]
@@ -364,8 +370,11 @@ def parse_dhcpd_conf(
         n = len(tokens)
         while i < n:
             tok = tokens[i]
-            if tok.kind == "semi":
+            if tok.kind in ("semi", "rbrace"):
                 i += 1
+                continue
+            if tok.kind == "lbrace":
+                _, i = _read_brace_block(tokens, i)
                 continue
             kw = tok.value.lower()
 
@@ -516,10 +525,7 @@ def parse_dhcpd_leases(content: str) -> dict[str, DhcpLease]:
             lease = DhcpLease(ip=ip)
             k = 0
             while k < len(inner):
-                if inner[k].kind == "semi":
-                    k += 1
-                    continue
-                stmt, k = _read_stmt(inner, k)
+                stmt, k = _next_block_stmt(inner, k)
                 if not stmt:
                     continue
                 words = [t.value for t in stmt]

@@ -94,6 +94,17 @@ def _direct_zone_child_label(fqdn: str, domain: str) -> str | None:
     return _normalize_label(rel, domain)
 
 
+def _qualify_fqdn(name: str, origin: str) -> str:
+    """Ensure a DNS hostname/mailbox from a zone file is a trailing-dot FQDN."""
+    clean = name.strip()
+    clean_origin = origin.strip().rstrip(".")
+    if clean == "@":
+        return f"{clean_origin}." if clean_origin else "."
+    if clean.endswith("."):
+        return clean
+    return f"{clean}.{clean_origin}." if clean_origin else f"{clean}."
+
+
 def _build_zone_settings(
     *,
     domain: str,
@@ -114,12 +125,21 @@ def _build_zone_settings(
             inline_signing=bool(zone_decl.inline_signing) if zone_decl else False,
         )
 
-    nameservers = [r.rdata.strip() for r in zone_file.records if r.rtype == "NS"]
+    apex_origin = domain.strip().lower().rstrip(".")
+    nameservers = [
+        _qualify_fqdn(r.rdata, domain)
+        for r in zone_file.records
+        if r.rtype == "NS" and r.fqdn.rstrip(".").lower() == apex_origin
+    ]
     return ZoneSettings(
         name=domain,
         ttl=zone_file.default_ttl or "1D",
-        primary_ns=zone_file.soa.mname if zone_file.soa else f"ns1.{domain}.",
-        admin_email=zone_file.soa.rname if zone_file.soa else f"hostmaster.{domain}.",
+        primary_ns=(
+            _qualify_fqdn(zone_file.soa.mname, domain) if zone_file.soa else f"ns1.{domain}."
+        ),
+        admin_email=(
+            _qualify_fqdn(zone_file.soa.rname, domain) if zone_file.soa else f"hostmaster.{domain}."
+        ),
         serial=zone_file.soa.serial if zone_file.soa else 1,
         nameservers=nameservers,
         ddns_enabled=ddns_enabled,
@@ -165,12 +185,19 @@ def import_snapshot_to_inventory(
     )
     if named_cfg is None:
         result.warnings.append(f"Missing {server_cfg.paths.named_conf} in snapshot.")
-    elif named_cfg.unmodeled_statements:
-        joined = ", ".join(named_cfg.unmodeled_statements)
-        result.warnings.append(
-            f"Unmodeled named.conf statement(s) ({joined}) are not preserved by `victor build` "
-            "(which replaces /etc/named.conf wholesale)."
-        )
+    else:
+        if named_cfg.unmodeled_statements:
+            joined = ", ".join(named_cfg.unmodeled_statements)
+            result.warnings.append(
+                f"Unmodeled named.conf statement(s) ({joined}) are not preserved by `victor build` "
+                "(which replaces /etc/named.conf wholesale)."
+            )
+        if named_cfg.duplicate_view_zones:
+            joined_dup = ", ".join(named_cfg.duplicate_view_zones)
+            result.warnings.append(
+                f"Zone(s) ({joined_dup}) appear in multiple named.conf views; "
+                "using the first view declaration."
+            )
 
     dhcp_text = loader(server_cfg.paths.dhcpd_conf)
     dhcp_cfg: DhcpConfig = (
@@ -194,7 +221,7 @@ def import_snapshot_to_inventory(
     zone_decls: dict[ZoneKind, BindZoneConfig | None] = {}
     zone_files: dict[ZoneKind, BindZoneFile | None] = {}
     for zone_key, domain in zone_pairs:
-        z_cfg = named_cfg.zones.get(domain) if named_cfg is not None else None
+        z_cfg = named_cfg.zones.get(domain.lower().rstrip(".")) if named_cfg is not None else None
         zone_decls[zone_key] = z_cfg
         zone_files[zone_key] = None
         if z_cfg is not None and z_cfg.file:
@@ -203,7 +230,16 @@ def import_snapshot_to_inventory(
             )
             z_text = loader(z_path)
             if z_text is not None:
-                zone_files[zone_key] = parse_zone_file(z_text, origin=domain)
+                parsed_zf = parse_zone_file(
+                    z_text,
+                    origin=domain,
+                    source_path=z_path,
+                    directory=named_cfg.directory if named_cfg else None,
+                    file_loader=loader,
+                )
+                zone_files[zone_key] = parsed_zf
+                for warn in parsed_zf.warnings:
+                    result.warnings.append(f"[{domain}] {warn}")
             else:
                 result.warnings.append(f"Zone file {z_path} for '{domain}' missing.")
 
@@ -395,8 +431,11 @@ def import_snapshot_to_inventory(
             continue
         dhcid_fqdns = {r.fqdn for r in zf.records if r.rtype == "DHCID"}
 
+        clean_domain = domain.strip().lower().rstrip(".")
         for rec in zf.records:
-            if rec.rtype in ("SOA", "NS"):
+            if rec.rtype == "SOA" or (
+                rec.rtype == "NS" and rec.fqdn.rstrip(".").lower() == clean_domain
+            ):
                 continue
             if rec.fqdn in dhcid_fqdns and rec.rtype in ("A", "AAAA", "DHCID", "TXT"):
                 if rec.rtype == "A":
@@ -434,12 +473,27 @@ def import_snapshot_to_inventory(
 
                 if addr in hosts_by_ip:
                     existing_host = hosts_by_ip[addr]
-                    if (
-                        existing_host.zone == z_key
-                        and existing_host.hostname != simple_label
-                        and simple_label not in existing_host.aliases
-                    ):
-                        existing_host.aliases.append(simple_label)
+                    if existing_host.zone == z_key:
+                        if (
+                            existing_host.hostname != simple_label
+                            and simple_label not in existing_host.aliases
+                        ):
+                            existing_host.aliases.append(simple_label)
+                    else:
+                        zone_settings[z_key].extra_records.append(
+                            ZoneExtraRecord(
+                                owner=_fqdn_owner(rec.fqdn, domain),
+                                ttl=rec.ttl,
+                                rtype=rec.rtype,
+                                rdata=rec.rdata,
+                            )
+                        )
+                        result.extra_records += 1
+                        result.warnings.append(
+                            f"Preserved A record '{rec.fqdn}' ({addr}) as extra record in "
+                            f"'{z_key}': IP already assigned to '{existing_host.hostname}' "
+                            f"({existing_host.zone})."
+                        )
                     continue
 
                 if (simple_label, z_key) in hosts_by_key:
@@ -513,15 +567,27 @@ def import_snapshot_to_inventory(
             rev_text = loader(rev_path)
             if rev_text is None:
                 continue
-            rev_zf = parse_zone_file(rev_text, origin=z_name)
+            rev_zf = parse_zone_file(
+                rev_text,
+                origin=z_name,
+                source_path=rev_path,
+                directory=named_cfg.directory,
+                file_loader=loader,
+            )
+            for warn in rev_zf.warnings:
+                result.warnings.append(f"[{z_name}] {warn}")
             rev_dhcid = {r.fqdn for r in rev_zf.records if r.rtype == "DHCID"}
             rev_settings = _build_zone_settings(
                 domain=z_name,
                 zone_file=rev_zf,
                 ddns_enabled=bool(config.network.ddns_zones),
+                zone_decl=z_cfg,
             )
+            clean_rev = z_name.strip().lower().rstrip(".")
             for rec in rev_zf.records:
-                if rec.rtype in ("SOA", "NS"):
+                if rec.rtype == "SOA" or (
+                    rec.rtype == "NS" and rec.fqdn.rstrip(".").lower() == clean_rev
+                ):
                     continue
                 if rec.fqdn in rev_dhcid:
                     continue

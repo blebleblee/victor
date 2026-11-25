@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import random
+import time
+
 from victor.parsers.bind import parse_named_conf, parse_zone_file
 from victor.parsers.dhcpd import normalize_mac, parse_dhcpd_conf, parse_dhcpd_leases
 
@@ -229,3 +232,166 @@ def test_parse_named_conf_records_unmodeled_statements() -> None:
     """
     parsed = parse_named_conf(conf)
     assert parsed.unmodeled_statements == ["acl", "logging", "controls"]
+
+
+def test_parse_dhcpd_nested_conditionals_do_not_hang() -> None:
+    conf = """
+    failover peer "homelab-dhcp" {
+        primary;
+        if exists agent.circuit-id { log(info, "relay"); }
+        address 192.168.0.2;
+        mclt 1800;
+    }
+    subnet 192.168.0.0 netmask 255.255.254.0 {
+        pool {
+            if substring (option vendor-class-identifier, 0, 9) = "PXEClient" {
+                filename "pxelinux.0";
+            } else {
+                filename "ipxe.efi";
+            }
+            range 192.168.1.10 192.168.1.20;
+        }
+    }
+    host pxe-box {
+        if exists user-class and option user-class = "iPXE" {
+            filename "http://boot.local/menu.ipxe";
+        }
+        hardware ethernet aa:bb:cc:dd:ee:44;
+        fixed-address 192.168.0.44;
+    }
+    zone home.arpa. {
+        if 1 = 1 { ignore client-updates; }
+        primary 192.168.0.2;
+        key dhcp-key;
+    }
+    } // stray closing brace
+    """
+    parsed = parse_dhcpd_conf(conf)
+    assert parsed.failover_peers["homelab-dhcp"].address == "192.168.0.2"
+    assert parsed.subnets[0].pools[0].ranges == [("192.168.1.10", "192.168.1.20")]
+    assert parsed.hosts[0].mac == "aa:bb:cc:dd:ee:44"
+    assert parsed.hosts[0].fixed_addresses == ["192.168.0.44"]
+    assert parsed.zones[0].key == "dhcp-key"
+
+    leases = parse_dhcpd_leases(
+        """
+        lease 192.168.1.15 {
+            starts 2 2026/11/25 10:00:00;
+            on commit { set ddns-fwd-name = "foo.home.arpa"; }
+            binding state active;
+            hardware ethernet 00:11:22:33:44:55;
+            client-hostname "foo";
+        }
+        """
+    )
+    assert leases["192.168.1.15"].mac == "00:11:22:33:44:55"
+    assert leases["192.168.1.15"].client_hostname == "foo"
+
+
+def test_parse_zone_file_ttl_unknown_rrtypes_and_directives() -> None:
+    root_zone = """
+$TTL 1D
+@ IN SOA ns1 admin ( 2026112501 3H 15M 1W 1D )
+  IN NS ns1
+web     3600 SSHFP 1 1 abcdef
+app     IN 1h HTTPS 1 . alpn=h2
+tls     1d12h TLSA 3 1 1 01234567
+sub     300 DS 12345 13 2 deadbeef
+$INCLUDE "/var/lib/named/master/extra.inc"
+$GENERATE 10-12 dyn-$ A 192.168.0.$
+after   IN A 192.168.0.99
+"""
+    inc_zone = 'extra 600 IN TXT "included"\n'
+
+    parsed = parse_zone_file(
+        root_zone,
+        origin="home.arpa",
+        source_path="/var/lib/named/master/home.arpa.zone",
+        file_loader=lambda p: inc_zone if p == "/var/lib/named/master/extra.inc" else None,
+    )
+    by_owner = {(r.owner, r.rtype): r for r in parsed.records}
+    assert by_owner[("web", "SSHFP")].ttl == "3600"
+    assert by_owner[("app", "HTTPS")].ttl == "1h"
+    assert by_owner[("tls", "TLSA")].ttl == "1d12h"
+    assert by_owner[("sub", "DS")].ttl == "300"
+    assert ("extra", "TXT") in by_owner
+    assert ("after", "A") in by_owner
+    assert any("$GENERATE" in w for w in parsed.warnings)
+
+    # Without file_loader, $INCLUDE emits a warning instead of being ignored silently.
+    no_loader = parse_zone_file(root_zone, origin="home.arpa")
+    assert any("$INCLUDE" in w for w in no_loader.warnings)
+    assert any("$GENERATE" in w for w in no_loader.warnings)
+
+
+def test_parse_named_conf_case_views_and_escaped_quotes() -> None:
+    conf = r"""
+    dnssec-policy "quoted-pol" {
+        keys { ksk lifetime unlimited algorithm "ecdsa\"256\\test"; };
+    };
+    view "internal" {
+        zone "Home.Arpa" { type master; file "master/internal.home.arpa.zone"; };
+    };
+    view "external" {
+        zone "HOME.ARPA." { type master; file "master/external.home.arpa.zone"; };
+    };
+    """
+    parsed = parse_named_conf(conf)
+    assert "home.arpa" in parsed.zones
+    assert parsed.zones["home.arpa"].file == "master/internal.home.arpa.zone"
+    assert parsed.view_zones["external"]["home.arpa"].file == "master/external.home.arpa.zone"
+    assert parsed.duplicate_view_zones == ["home.arpa"]
+    stmt = " ".join(parsed.dnssec_policies["quoted-pol"].statements)
+    assert r'"ecdsa\"256\\test"' in stmt
+    # Re-parsing the rendered dnssec-policy preserves validity and exact token value.
+    reparsed = parse_named_conf(f'dnssec-policy "quoted-pol" {{ {stmt} }};')
+    assert " ".join(reparsed.dnssec_policies["quoted-pol"].statements) == stmt
+
+
+def test_parsers_fuzz_randomized_inputs_complete_quickly() -> None:
+    rng = random.Random(20261125)
+    dhcp_frags = [
+        'host h{i} {{ if exists user-class {{ filename "a"; }} fixed-address 192.168.0.10; }}',
+        (
+            'pool {{ if substring(x,0,1) = "a" {{ deny members of "b"; }} '
+            "range 192.168.1.1 192.168.1.2; }}"
+        ),
+        'failover peer "p" {{ primary; {{ nested {{ }} }} }}',
+        "subnet 192.168.0.0 netmask 255.255.254.0 {{ option routers 192.168.0.1; }}",
+        'include "/etc/missing.conf";',
+        "{{ }}",
+        "}}",
+        ";",
+    ]
+    bind_frags = [
+        'options {{ directory "/var/lib/named"; }};',
+        'view "v{i}" {{ zone "Example.{i}" {{ type master; file "m"; }}; }};',
+        'dnssec-policy "p{i}" {{ keys {{ ksk key-directory "a\\"b"; }}; }};',
+        "{{ }}",
+        "}}",
+        ";",
+    ]
+    zone_frags = [
+        "$TTL 1D",
+        "$ORIGIN sub{i}",
+        "$GENERATE 1-3 h-$ A 192.168.0.$",
+        '$INCLUDE "inc{i}.zone"',
+        "w{i} 3600 SSHFP 1 1 abcd",
+        "x{i} IN 60 HTTPS 1 .",
+        "@ IN SOA ns1 hostmaster ( 1 2 3 4 5 )",
+        "; comment",
+    ]
+
+    start = time.monotonic()
+    for seed_idx in range(40):
+        rng.seed(seed_idx)
+        dhcp_text = "\n".join(rng.choice(dhcp_frags).format(i=j) for j in range(12))
+        named_text = "\n".join(rng.choice(bind_frags).format(i=j) for j in range(12))
+        zone_text = "\n".join(rng.choice(zone_frags).format(i=j) for j in range(12))
+
+        parse_dhcpd_conf(dhcp_text)
+        parse_dhcpd_leases(f"lease 192.168.1.{seed_idx} {{\n{dhcp_text}\n}}")
+        parse_named_conf(named_text)
+        parse_zone_file(zone_text, origin="home.arpa")
+    elapsed = time.monotonic() - start
+    assert elapsed < 2.0

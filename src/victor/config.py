@@ -195,6 +195,20 @@ class VictorConfig(BaseModel):
             raise ValueError(f"Expected at most one primary server, found: {primaries}")
         return value
 
+    def server_ipv4_addresses(self) -> list[ipaddress.IPv4Address]:
+        """Return explicit `ip` or IPv4 `host` literals configured across `servers`."""
+        addrs: list[ipaddress.IPv4Address] = []
+        for srv in self.servers.values():
+            candidate = srv.ip
+            if candidate is None:
+                try:
+                    candidate = ipaddress.IPv4Address(srv.host)
+                except ipaddress.AddressValueError:
+                    continue
+            if candidate not in addrs:
+                addrs.append(candidate)
+        return addrs
+
 
 def load_config(path: Path) -> VictorConfig:
     """Load and validate a victor.yaml configuration file."""

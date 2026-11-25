@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import posixpath
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,7 @@ class BindZoneConfig(BaseModel):
     key_directory: str | None = None
     inline_signing: bool | None = None
     source_file: str | None = None
+    view: str | None = None
 
 
 class BindDnssecPolicy(BaseModel):
@@ -57,6 +59,8 @@ class NamedConfig(BaseModel):
     keys: list[str] = Field(default_factory=list)
     key_includes: list[str] = Field(default_factory=list)
     zones: dict[str, BindZoneConfig] = Field(default_factory=dict)
+    view_zones: dict[str, dict[str, BindZoneConfig]] = Field(default_factory=dict)
+    duplicate_view_zones: list[str] = Field(default_factory=list)
     included_files: list[str] = Field(default_factory=list)
     missing_includes: list[str] = Field(default_factory=list)
     unmodeled_statements: list[str] = Field(default_factory=list)
@@ -283,8 +287,11 @@ def _parse_options_block(inner: list[_Token], config: NamedConfig) -> None:
             config.dnssec_validation = stmt[0].value.lower()
 
 
-def _parse_zone_block(zone_name: str, inner: list[_Token], source_file: str) -> BindZoneConfig:
-    zone = BindZoneConfig(name=zone_name.rstrip("."), source_file=source_file)
+def _parse_zone_block(
+    zone_name: str, inner: list[_Token], source_file: str, *, view: str | None = None
+) -> BindZoneConfig:
+    clean_name = zone_name.strip().lower().rstrip(".") or "."
+    zone = BindZoneConfig(name=clean_name, source_file=source_file, view=view)
     i = 0
     n = len(inner)
     while i < n:
@@ -325,7 +332,7 @@ def _format_block_statements(tokens: list[_Token]) -> list[str]:
     i = 0
     n = len(tokens)
     while i < n:
-        if tokens[i].kind == "semi":
+        if tokens[i].kind in ("semi", "rbrace"):
             i += 1
             continue
         stmt, i = _read_until_semi(tokens, i)
@@ -340,7 +347,11 @@ def _format_block_statements(tokens: list[_Token]) -> list[str]:
                 sub = _format_block_statements(inner)
                 rendered.append("{ " + " ".join(sub) + " }")
                 continue
-            rendered.append(f'"{t.value}"' if t.kind == "string" else t.value)
+            if t.kind == "string":
+                escaped = t.value.replace("\\", "\\\\").replace('"', '\\"')
+                rendered.append(f'"{escaped}"')
+            else:
+                rendered.append(t.value)
             j += 1
         statements.append(" ".join(rendered) + ";")
     return statements
@@ -376,7 +387,9 @@ def parse_named_conf(
     config = NamedConfig()
     visited: set[str] = set()
 
-    def _parse_tokens(tokens: list[_Token], current_path: str) -> None:
+    def _parse_tokens(
+        tokens: list[_Token], current_path: str, current_view: str | None = None
+    ) -> None:
         i = 0
         n = len(tokens)
         while i < n:
@@ -407,7 +420,11 @@ def parse_named_conf(
                             config.missing_includes.append(inc_path)
                         else:
                             config.included_files.append(inc_path)
-                            _parse_tokens(_tokenize_named_conf(loaded), inc_path)
+                            _parse_tokens(
+                                _tokenize_named_conf(loaded),
+                                inc_path,
+                                current_view=current_view,
+                            )
                 continue
 
             if kw == "options":
@@ -427,16 +444,29 @@ def parse_named_conf(
                     j += 1
                 inner, i = _read_block(tokens, j)
                 if zone_name is not None:
-                    parsed_zone = _parse_zone_block(zone_name, inner, current_path)
-                    config.zones[parsed_zone.name] = parsed_zone
+                    parsed_zone = _parse_zone_block(
+                        zone_name, inner, current_path, view=current_view
+                    )
+                    if current_view is not None:
+                        config.view_zones.setdefault(current_view, {})[parsed_zone.name] = (
+                            parsed_zone
+                        )
+                    if parsed_zone.name in config.zones:
+                        if parsed_zone.name not in config.duplicate_view_zones:
+                            config.duplicate_view_zones.append(parsed_zone.name)
+                    else:
+                        config.zones[parsed_zone.name] = parsed_zone
                 continue
 
             if kw == "view":
                 j = i + 1
+                view_name: str | None = None
                 while j < n and tokens[j].kind != "lbrace":
+                    if view_name is None and tokens[j].kind in ("string", "word"):
+                        view_name = tokens[j].value
                     j += 1
                 inner, i = _read_block(tokens, j)
-                _parse_tokens(inner, current_path)
+                _parse_tokens(inner, current_path, current_view=view_name or "default")
                 continue
 
             if kw == "dnssec-policy" and i + 1 < n:
@@ -577,12 +607,21 @@ def _tokenize_rr_line(line: str) -> list[str]:
     return tokens
 
 
+_TTL_TOKEN_RE = re.compile(r"^(?:\d+|(?:\d+[smhdw])+)$", re.IGNORECASE)
+
+
 def _is_ttl_token(token: str) -> bool:
-    if token.isdigit():
-        return True
-    return (
-        len(token) >= 2 and token[:-1].isdigit() and token[-1].lower() in {"s", "m", "h", "d", "w"}
-    )
+    return bool(_TTL_TOKEN_RE.match(token))
+
+
+def _qualify_origin(raw: str, current_origin: str) -> str:
+    clean = raw.strip()
+    if clean == ".":
+        return "."
+    if clean.endswith("."):
+        return clean
+    base = current_origin.strip(".")
+    return f"{clean}.{base}." if base else f"{clean}."
 
 
 def _qualify_owner(owner: str, origin: str) -> str:
@@ -594,108 +633,149 @@ def _qualify_owner(owner: str, origin: str) -> str:
     return f"{owner}.{clean_origin}" if clean_origin else owner
 
 
-def parse_zone_file(content: str, *, origin: str) -> BindZoneFile:
+def parse_zone_file(
+    content: str,
+    *,
+    origin: str,
+    source_path: str | None = None,
+    directory: str | None = None,
+    file_loader: FileLoader | None = None,
+) -> BindZoneFile:
     """Parse an RFC-1035 BIND9 master zone file."""
-    current_origin = origin.rstrip(".") + "." if origin != "." else "."
-    zone_file = BindZoneFile(origin=current_origin.rstrip(".") or ".")
-    last_owner = "@"
+    root_origin = origin.rstrip(".") + "." if origin != "." else "."
+    zone_file = BindZoneFile(origin=root_origin.rstrip(".") or ".")
     classes = {"IN", "CH", "HS"}
-    known_types = {
-        "SOA",
-        "NS",
-        "A",
-        "AAAA",
-        "CNAME",
-        "PTR",
-        "MX",
-        "TXT",
-        "SRV",
-        "DHCID",
-        "CAA",
-        "NAPTR",
-    }
+    visited_includes: set[str] = (
+        {posixpath.normpath(source_path)} if source_path is not None else set()
+    )
 
-    for line in _join_zone_logical_lines(content):
-        stripped = line.lstrip()
-        if not stripped:
-            continue
-        has_leading_ws = len(line) != len(stripped)
-        tokens = _tokenize_rr_line(line)
-        if not tokens:
-            continue
+    def _parse_zone_content(text: str, initial_origin: str, cur_source: str | None) -> None:
+        current_origin = initial_origin
+        last_owner = "@"
 
-        head = tokens[0].upper()
-        if head == "$ORIGIN" and len(tokens) >= 2:
-            current_origin = tokens[1]
-            continue
-        if head == "$TTL" and len(tokens) >= 2:
-            zone_file.default_ttl = tokens[1]
-            continue
-        if head.startswith("$"):
-            continue
+        for line in _join_zone_logical_lines(text):
+            stripped = line.lstrip()
+            if not stripped:
+                continue
+            has_leading_ws = len(line) != len(stripped)
+            tokens = _tokenize_rr_line(line)
+            if not tokens:
+                continue
 
-        idx = 0
-        if has_leading_ws:
-            owner = last_owner
-        else:
-            owner = tokens[0]
-            last_owner = owner
-            idx = 1
-
-        ttl: str | None = None
-        record_class = "IN"
-
-        while idx < len(tokens):
-            tok_upper = tokens[idx].upper()
-            if tok_upper in classes:
-                record_class = tok_upper
-                idx += 1
-            elif (
-                _is_ttl_token(tokens[idx])
-                and idx + 1 < len(tokens)
-                and (tokens[idx + 1].upper() in classes or tokens[idx + 1].upper() in known_types)
-            ):
-                ttl = tokens[idx]
-                idx += 1
-            else:
-                break
-
-        if idx >= len(tokens):
-            zone_file.warnings.append(f"Unrecognized zone line: {line.strip()}")
-            continue
-
-        rtype = tokens[idx].upper()
-        rdata_tokens = tokens[idx + 1 :]
-        rdata = " ".join(rdata_tokens)
-        fqdn = _qualify_owner(owner, current_origin)
-
-        if rtype == "SOA":
-            if len(rdata_tokens) >= 7:
-                try:
-                    serial = int(rdata_tokens[2])
-                    zone_file.soa = BindSoaRecord(
-                        mname=rdata_tokens[0],
-                        rname=rdata_tokens[1],
-                        serial=serial,
-                        refresh=rdata_tokens[3],
-                        retry=rdata_tokens[4],
-                        expire=rdata_tokens[5],
-                        minimum=rdata_tokens[6],
+            head = tokens[0].upper()
+            if head == "$ORIGIN" and len(tokens) >= 2:
+                current_origin = _qualify_origin(tokens[1], current_origin)
+                continue
+            if head == "$TTL" and len(tokens) >= 2:
+                zone_file.default_ttl = tokens[1]
+                continue
+            if head == "$INCLUDE" and len(tokens) >= 2:
+                inc_raw = tokens[1].strip('"')
+                candidates: list[str] = []
+                if inc_raw.startswith("/"):
+                    candidates.append(resolve_bind_zone_path(inc_raw, "/"))
+                else:
+                    if directory:
+                        candidates.append(resolve_bind_zone_path(inc_raw, directory))
+                    if cur_source:
+                        rel_candidate = resolve_bind_zone_path(
+                            inc_raw, posixpath.dirname(cur_source)
+                        )
+                        if rel_candidate not in candidates:
+                            candidates.append(rel_candidate)
+                    if not candidates:
+                        candidates.append(resolve_bind_zone_path(inc_raw, "/"))
+                inc_path = candidates[0]
+                inc_origin = (
+                    _qualify_origin(tokens[2], current_origin)
+                    if len(tokens) >= 3
+                    else current_origin
+                )
+                if any(cand in visited_includes for cand in candidates):
+                    zone_file.warnings.append(f"Recursive zone $INCLUDE cycle skipped: {inc_path}")
+                elif file_loader is None:
+                    zone_file.warnings.append(
+                        f"Zone $INCLUDE '{inc_raw}' ignored (no file loader available)."
                     )
-                except ValueError:
-                    zone_file.warnings.append(f"Non-integer SOA serial in line: {line.strip()}")
+                else:
+                    loaded: str | None = None
+                    for cand in candidates:
+                        loaded = file_loader(cand)
+                        if loaded is not None:
+                            inc_path = cand
+                            break
+                    if loaded is None:
+                        zone_file.warnings.append(f"Missing zone $INCLUDE file: {inc_path}")
+                    else:
+                        visited_includes.add(inc_path)
+                        _parse_zone_content(loaded, inc_origin, inc_path)
+                continue
+            if head.startswith("$"):
+                src_label = cur_source or zone_file.origin
+                zone_file.warnings.append(
+                    f"Unsupported zone directive '{head}' ignored in {src_label}: {line.strip()}"
+                )
+                continue
+
+            idx = 0
+            if has_leading_ws:
+                owner = last_owner
             else:
-                zone_file.warnings.append(f"Malformed SOA record: {line.strip()}")
+                owner = tokens[0]
+                last_owner = owner
+                idx = 1
 
-        zone_file.records.append(
-            BindZoneRecord(
-                owner=owner,
-                fqdn=fqdn,
-                ttl=ttl,
-                record_class=record_class,
-                rtype=rtype,
-                rdata=rdata,
+            ttl: str | None = None
+            record_class = "IN"
+
+            while idx < len(tokens):
+                tok_upper = tokens[idx].upper()
+                if tok_upper in classes:
+                    record_class = tok_upper
+                    idx += 1
+                elif ttl is None and _is_ttl_token(tokens[idx]) and idx + 1 < len(tokens):
+                    ttl = tokens[idx]
+                    idx += 1
+                else:
+                    break
+
+            if idx >= len(tokens):
+                zone_file.warnings.append(f"Unrecognized zone line: {line.strip()}")
+                continue
+
+            rtype = tokens[idx].upper()
+            rdata_tokens = tokens[idx + 1 :]
+            rdata = " ".join(rdata_tokens)
+            fqdn = _qualify_owner(owner, current_origin)
+
+            if rtype == "SOA":
+                if len(rdata_tokens) >= 7:
+                    try:
+                        serial = int(rdata_tokens[2])
+                        zone_file.soa = BindSoaRecord(
+                            mname=rdata_tokens[0],
+                            rname=rdata_tokens[1],
+                            serial=serial,
+                            refresh=rdata_tokens[3],
+                            retry=rdata_tokens[4],
+                            expire=rdata_tokens[5],
+                            minimum=rdata_tokens[6],
+                        )
+                    except ValueError:
+                        zone_file.warnings.append(f"Non-integer SOA serial in line: {line.strip()}")
+                else:
+                    zone_file.warnings.append(f"Malformed SOA record: {line.strip()}")
+
+            zone_file.records.append(
+                BindZoneRecord(
+                    owner=owner,
+                    fqdn=fqdn,
+                    ttl=ttl,
+                    record_class=record_class,
+                    rtype=rtype,
+                    rdata=rdata,
+                )
             )
-        )
 
+    _parse_zone_content(content, root_origin, source_path)
     return zone_file

@@ -258,6 +258,84 @@ servers:
     assert '"self.named_conf"' in built.stdout
     assert (tmp_path / "generated" / "primary" / "etc" / "dhcpd.conf").is_file()
 
+
+def test_cli_extra_zone_room_and_host_skips_server_ips(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "victor.yaml"
+    cfg_path.write_text(
+        """version: 1
+network:
+  subnet_cidr: 192.168.0.0/23
+  main_domain: home.arpa
+  lab_domain: lab.home.arpa
+  extra_zones:
+    - domain: vmhost.lab.home.arpa
+      subnets:
+        - 192.168.50.0/24
+servers:
+  primary:
+    role: primary
+    host: 192.168.0.2
+""",
+        encoding="utf-8",
+    )
+    inv_dir = tmp_path / "inventory"
+    inv_dir.mkdir()
+    (inv_dir / "network.yaml").write_text(
+        """subnet_cidr: 192.168.0.0/23
+gateway: 192.168.0.1
+main_domain: home.arpa
+lab_domain: lab.home.arpa
+extra_zones:
+  - domain: vmhost.lab.home.arpa
+    subnets:
+      - 192.168.50.0/24
+""",
+        encoding="utf-8",
+    )
+    (inv_dir / "rooms.yaml").write_text("rooms: {}\n", encoding="utf-8")
+    (inv_dir / "hosts.yaml").write_text("hosts: []\n", encoding="utf-8")
+
+    vm_room = runner.invoke(
+        app,
+        [
+            "room",
+            "add",
+            "vms",
+            "192.168.50.10",
+            "192.168.50.20",
+            "--zone",
+            "vmhost.lab.home.arpa",
+            "--config",
+            str(cfg_path),
+        ],
+    )
+    assert vm_room.exit_code == 0
+
+    vm_host = runner.invoke(
+        app,
+        [
+            "host",
+            "add",
+            "vm1",
+            "--zone",
+            "vmhost.lab.home.arpa",
+            "--mode",
+            "static",
+            "--config",
+            str(cfg_path),
+        ],
+    )
+    assert vm_host.exit_code == 0
+    assert "192.168.50.1" in vm_host.stdout
+
+    main_host = runner.invoke(
+        app,
+        ["host", "add", "srv-extra", "--mode", "static", "--config", str(cfg_path)],
+    )
+    assert main_host.exit_code == 0
+    # 192.168.0.1 is gateway and 192.168.0.2 is victor.yaml primary server IP.
+    assert "192.168.0.3" in main_host.stdout
+
     dep_missing = runner.invoke(
         app,
         ["deploy", "--config", str(cfg_path), "--generated", str(tmp_path / "no-gen")],

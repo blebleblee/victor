@@ -268,6 +268,16 @@ def _load_snapshot_zone_texts(
     return resolved, texts
 
 
+def _qualify_dns_target(name: str, origin: str) -> str:
+    clean = name.strip()
+    clean_origin = origin.strip().rstrip(".")
+    if clean == "@":
+        return f"{clean_origin}." if clean_origin else "."
+    if clean.endswith("."):
+        return clean
+    return f"{clean}.{clean_origin}." if clean_origin else f"{clean}."
+
+
 def _compute_ns_a_records(
     *,
     origin: str,
@@ -964,22 +974,22 @@ def build_configs(
             default_ns.append(f"ns2.{main_domain}.")
 
         main_nameservers = (
-            main_zone_settings.nameservers
+            [_qualify_dns_target(ns, main_domain) for ns in main_zone_settings.nameservers]
             if main_zone_settings and main_zone_settings.nameservers
             else default_ns
         )
         lab_nameservers = (
-            lab_zone_settings.nameservers
+            [_qualify_dns_target(ns, lab_domain) for ns in lab_zone_settings.nameservers]
             if lab_zone_settings and lab_zone_settings.nameservers
             else main_nameservers
         )
         primary_ns = (
-            main_zone_settings.primary_ns
+            _qualify_dns_target(main_zone_settings.primary_ns, main_domain)
             if main_zone_settings and main_zone_settings.primary_ns
             else main_nameservers[0]
         )
         admin_email = (
-            main_zone_settings.admin_email
+            _qualify_dns_target(main_zone_settings.admin_email, main_domain)
             if main_zone_settings and main_zone_settings.admin_email
             else f"hostmaster.{main_domain}."
         )
@@ -994,7 +1004,7 @@ def build_configs(
                 continue
             ez_settings = inventory.network.zones.get(ez.domain)
             ez_ns = (
-                ez_settings.nameservers
+                [_qualify_dns_target(ns, ez.domain) for ns in ez_settings.nameservers]
                 if ez_settings and ez_settings.nameservers
                 else main_nameservers
             )
@@ -1054,10 +1064,14 @@ def build_configs(
                 origin=domain,
                 ttl=z_settings.ttl if z_settings else "1D",
                 primary_ns=(
-                    z_settings.primary_ns if z_settings and z_settings.primary_ns else primary_ns
+                    _qualify_dns_target(z_settings.primary_ns, domain)
+                    if z_settings and z_settings.primary_ns
+                    else primary_ns
                 ),
                 admin_email=(
-                    z_settings.admin_email if z_settings and z_settings.admin_email else admin_email
+                    _qualify_dns_target(z_settings.admin_email, domain)
+                    if z_settings and z_settings.admin_email
+                    else admin_email
                 ),
                 serial=serial,
                 nameservers=z_ns,

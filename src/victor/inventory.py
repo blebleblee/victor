@@ -240,6 +240,14 @@ class NetworkInventory(BaseModel):
             return self.zones[clean].name.rstrip(".")
         return clean
 
+    def networks_for_zone(self, zone: str) -> list[ipaddress.IPv4Network]:
+        """Return IPv4 networks associated with `zone` (`extra_zones` or `subnet_cidr`)."""
+        clean = zone.strip().lower().rstrip(".")
+        for ez in self.extra_zones:
+            if ez.domain.lower() == clean and ez.subnets:
+                return [ipaddress.IPv4Network(cidr, strict=False) for cidr in ez.subnets]
+        return [ipaddress.IPv4Network(self.subnet_cidr, strict=False)]
+
     @field_validator("subnet_cidr")
     @classmethod
     def validate_subnet(cls, value: str) -> str:
@@ -382,15 +390,15 @@ class Inventory(BaseModel):
     @model_validator(mode="after")
     def validate_uniqueness_and_bounds(self) -> Inventory:
         """Enforce unique hostnames per zone, unique active IPs/MACs, and subnet bounds."""
-        subnet = ipaddress.IPv4Network(self.network.subnet_cidr, strict=False)
         allowed_nets = self.network.allowed_host_networks()
         valid_zones = self.network.known_zone_keys()
 
         for room_id, room in self.rooms.items():
-            if room.start_ip not in subnet or room.end_ip not in subnet:
+            if not any(room.start_ip in net and room.end_ip in net for net in allowed_nets):
+                allowed_str = ", ".join(str(n) for n in allowed_nets)
                 raise ValueError(
                     f"Room '{room_id}' ({room.start_ip}-{room.end_ip}) "
-                    f"lies outside subnet {self.network.subnet_cidr}."
+                    f"lies outside configured subnet(s) {allowed_str}."
                 )
 
         seen_names: set[tuple[str, str]] = set()

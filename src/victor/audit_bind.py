@@ -104,7 +104,7 @@ def _audit_reverse_zone_declarations(
     findings: list[AuditFinding],
 ) -> None:
     for rev_zone in expected_reverse_zones(config):
-        rz = named_cfg.zones.get(rev_zone)
+        rz = named_cfg.zones.get(rev_zone.lower())
         if rz is None:
             findings.append(
                 AuditFinding(
@@ -204,7 +204,7 @@ def _audit_primary_zone_acls_and_dnssec(
 
     if zone.dnssec_policy:
         if (
-            zone.dnssec_policy not in ("default", "insecure")
+            zone.dnssec_policy not in ("default", "insecure", "none")
             and zone.dnssec_policy not in named_cfg.dnssec_policies
         ):
             findings.append(
@@ -231,18 +231,20 @@ def _audit_primary_zone_acls_and_dnssec(
                     ),
                 )
             )
-        if zone_name in config.network.ddns_zones and not zone.inline_signing:
+        is_dynamic = bool(zone.allow_update or zone.update_policy)
+        if zone.dnssec_policy != "none" and not is_dynamic and not zone.inline_signing:
             findings.append(
                 AuditFinding(
                     check_id=f"bind.zone.{zone_name}.inline_signing",
                     category="bind",
                     severity="warn",
                     server=server_name,
-                    title=f"DNSSEC + DDNS zone '{zone_name}' lacks inline-signing yes",
+                    title=f"Static DNSSEC zone '{zone_name}' lacks inline-signing yes",
                     detail=(
-                        "BIND9 requires `inline-signing yes;` for dnssec-policy "
-                        "alongside dynamic DDNS updates."
+                        "BIND 9.18 requires `inline-signing yes;` for static zones "
+                        "using `dnssec-policy`."
                     ),
+                    remediation="Add `inline-signing yes;` to the static zone declaration.",
                 )
             )
 
@@ -286,7 +288,24 @@ def _audit_primary_zone_file(
         )
         return
 
-    parsed_zone = parse_zone_file(zone_text, origin=zone_name)
+    parsed_zone = parse_zone_file(
+        zone_text,
+        origin=zone_name,
+        source_path=resolved_path,
+        directory=named_cfg.directory,
+        file_loader=file_loader,
+    )
+    if parsed_zone.warnings:
+        findings.append(
+            AuditFinding(
+                check_id=f"bind.zonefile.{zone_name}.warnings",
+                category="bind",
+                severity="warn",
+                server=server_name,
+                title=f"Zone file '{zone_name}' directive or syntax warning(s)",
+                detail="; ".join(parsed_zone.warnings),
+            )
+        )
     if parsed_zone.soa is None:
         findings.append(
             AuditFinding(
@@ -430,8 +449,24 @@ def audit_bind_server(
         findings=findings,
     )
 
+    if named_cfg.duplicate_view_zones:
+        findings.append(
+            AuditFinding(
+                check_id="bind.views.duplicate_zones",
+                category="bind",
+                severity="warn",
+                server=server_name,
+                title="Zone(s) defined in multiple BIND9 views",
+                detail=", ".join(named_cfg.duplicate_view_zones),
+                remediation=(
+                    "Victor models a single view per zone; inspect per-view differences "
+                    "before importing or building."
+                ),
+            )
+        )
+
     for zone_name in expected_zones(config):
-        zone = named_cfg.zones.get(zone_name)
+        zone = named_cfg.zones.get(zone_name.lower())
         if zone is None:
             findings.append(
                 AuditFinding(

@@ -4,6 +4,17 @@ All notable changes to Victor are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **DHCP & BIND9 parser hardening (`src/victor/parsers/dhcpd.py`, `src/victor/parsers/bind.py`, `src/victor/pull.py`):**
+  - Prevented infinite loops in `parse_dhcpd_conf` and `parse_dhcpd_leases` when nested `{ ... }` conditionals (e.g. PXE `if`/`else`, `on commit`) or unmatched `}` appear inside `host`, `pool`, `failover peer`, `zone`, `lease`, or top-level blocks.
+  - Recognized TTLs before arbitrary DNS RR types (such as `SSHFP`, `HTTPS`, `TLSA`, `DS`), expanded `$INCLUDE` when a loader is available while warning on unloaded `$INCLUDE`/`$GENERATE`/unsupported `$` directives, lowercased `named.conf` zone keys, preserved split `view` declarations without silent overwrites, and preserved backslash/quote escapes in `dnssec-policy` strings.
+- **Importer & builder record safety (`src/victor/importer.py`, `src/victor/build.py`):**
+  - Qualified imported `primary_ns`, `admin_email`, and apex `nameservers` (plus inherited zone metadata in `victor build`) to trailing-dot FQDNs so relative names never leak across `lab`, `extra_zones`, or reverse zones.
+  - Preserved cross-zone shared-IP `A` records as `ZoneExtraRecord` entries with a warning instead of silently dropping them, and surfaced zone-parser warnings and view-collision warnings during import.
+- **DNSSEC audit & extra-zone IP allocation (`src/victor/audit_bind.py`, `src/victor/allocator.py`, `src/victor/hosts.py`, `src/victor/inventory.py`, `src/victor/config.py`, `src/victor/cli.py`):**
+  - Updated DNSSEC audit rules to recognize built-in `dnssec-policy "none"` and check `inline-signing yes;` on static non-`none` zones rather than dynamic DDNS zones.
+  - Wired extra-zone routed subnets, `victor room add --zone <extra>` zone preservation/bounds, and `victor.yaml` server IPv4 reservations into host allocation, room summaries, and CLI commands.
+
 ## [0.2.0] - 2026-11-25
 
 ### Added

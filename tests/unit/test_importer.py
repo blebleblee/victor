@@ -395,3 +395,131 @@ def test_import_warns_about_unmodeled_named_conf_statements(tmp_path: Path) -> N
         "Unmodeled named.conf statement(s) (acl)" in w and "/etc/named.conf" in w
         for w in res.warnings
     )
+
+
+def test_import_to_build_roundtrip_relative_ns_shared_ip_ttl_and_dhcp_conditionals(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from victor.build import build_configs
+
+    def _ok_runner(
+        cmd: list[str], *, stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        del stdin_bytes
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    snap_id = "20261125T120000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named" / "master").mkdir(parents=True)
+
+    (files / "etc" / "named.conf").write_text(
+        """options { directory "/var/lib/named"; };
+zone "Home.Arpa" { type master; file "master/home.arpa.zone"; };
+zone "lab.home.arpa" { type master; file "master/lab.home.arpa.zone"; };
+zone "0.168.192.in-addr.arpa" { type master; file "master/0.168.192.in-addr.arpa.zone"; };
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1 hostmaster ( 2026112501 3H 15M 1W 1D )
+@ IN NS  ns1
+ns1     IN A    192.168.0.2
+printer IN A    192.168.0.40
+web     3600 SSHFP 1 1 abcd
+$INCLUDE "master/home-extra.inc"
+$GENERATE 10-11 dyn-$ A 192.168.0.$
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "home-extra.inc").write_text(
+        "app 1h HTTPS 1 . alpn=h2\n", encoding="utf-8"
+    )
+    (files / "var" / "lib" / "named" / "master" / "lab.home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. hostmaster.home.arpa. ( 2026112501 3H 15M 1W 1D )
+@ IN NS  ns1.home.arpa.
+printer-lab IN A 192.168.0.40
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "0.168.192.in-addr.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. hostmaster.home.arpa. ( 2026112501 3H 15M 1W 1D )
+@ IN NS  ns1.home.arpa.
+""",
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.conf").write_text(
+        """authoritative;
+subnet 192.168.0.0 netmask 255.255.254.0 {
+    option routers 192.168.0.1;
+    pool {
+        if substring (option vendor-class-identifier, 0, 9) = "PXEClient" {
+            filename "pxelinux.0";
+        }
+        range 192.168.1.100 192.168.1.200;
+    }
+}
+host printer {
+    if exists user-class { filename "ipxe.efi"; }
+    hardware ethernet aa:bb:cc:dd:ee:40;
+    fixed-address 192.168.0.40;
+}
+""",
+        encoding="utf-8",
+    )
+
+    cfg = _config()
+    res = import_snapshot_to_inventory(cfg, base_dir=tmp_path)
+    assert any("printer-lab.lab.home.arpa" in w and "192.168.0.40" in w for w in res.warnings)
+    assert any("$GENERATE" in w for w in res.warnings)
+
+    inv = load_inventory(tmp_path / "inventory")
+    assert inv.network.zones["main"].primary_ns == "ns1.home.arpa."
+    assert inv.network.zones["main"].admin_email == "hostmaster.home.arpa."
+    assert inv.network.zones["main"].nameservers == ["ns1.home.arpa."]
+    assert any(
+        r.owner == "printer-lab.lab.home.arpa." and r.rtype == "A" and r.rdata == "192.168.0.40"
+        for r in inv.network.zones["lab"].extra_records
+    )
+
+    manifest = build_configs(cfg, base_dir=tmp_path, validate=True, runner=_ok_runner)
+    assert not [v for v in manifest.validations if v.status == "fail"]
+
+    built_main = (
+        tmp_path / "generated" / "primary" / "var" / "lib" / "named" / "master" / "home.arpa.zone"
+    ).read_text(encoding="utf-8")
+    built_lab = (
+        tmp_path
+        / "generated"
+        / "primary"
+        / "var"
+        / "lib"
+        / "named"
+        / "master"
+        / "lab.home.arpa.zone"
+    ).read_text(encoding="utf-8")
+    built_rev = (
+        tmp_path
+        / "generated"
+        / "primary"
+        / "var"
+        / "lib"
+        / "named"
+        / "master"
+        / "0.168.192.in-addr.arpa.zone"
+    ).read_text(encoding="utf-8")
+
+    assert "ns1.home.arpa. hostmaster.home.arpa." in built_rev
+    assert "@   IN NS   ns1.home.arpa." in built_rev
+    assert "3600 IN SSHFP" in built_main
+    assert "1h IN HTTPS" in built_main
+    assert "printer-lab.lab.home.arpa." in built_lab
+    assert "192.168.0.40" in built_lab

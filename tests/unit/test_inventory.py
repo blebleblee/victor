@@ -281,3 +281,66 @@ def test_inventory_rejects_unsafe_freeform_config_strings() -> None:
     # Classless RFC 2317 reverse record owners containing `/` remain valid.
     rec = ZoneExtraRecord(owner="0/26", rtype="NS", rdata="ns1.branch.example.")
     assert rec.owner == "0/26"
+
+
+def test_extra_zone_allocation_rooms_and_reserved_server_ips() -> None:
+    from victor.config import HypervisorZoneConfig
+
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            gateway=ipaddress.IPv4Address("192.168.0.1"),
+            extra_zones=[
+                HypervisorZoneConfig(
+                    domain="vmhost.lab.home.arpa",
+                    subnets=["192.168.50.0/24"],
+                    ddns_enabled=False,
+                )
+            ],
+        ),
+        rooms={},
+        hosts=[],
+    )
+
+    # Extra-zone room preserves its default_zone and subnet bounds.
+    add_room(
+        inv,
+        room_id="vmhost-vms",
+        start_ip=ipaddress.IPv4Address("192.168.50.10"),
+        end_ip=ipaddress.IPv4Address("192.168.50.20"),
+        default_zone="vmhost.lab.home.arpa",
+    )
+    assert inv.rooms["vmhost-vms"].default_zone == "vmhost.lab.home.arpa"
+
+    with pytest.raises(AllocationError, match="Unknown zone"):
+        add_room(
+            inv,
+            room_id="bad-zone-room",
+            start_ip=ipaddress.IPv4Address("192.168.0.30"),
+            end_ip=ipaddress.IPv4Address("192.168.0.40"),
+            default_zone="nonexistent.arpa",
+        )
+
+    # Host added to extra zone without explicit IP allocates from 192.168.50.0/24, not main LAN.
+    vm1 = add_host(
+        inv,
+        hostname="vm1",
+        zone="vmhost.lab.home.arpa",
+        mode="static",
+    )
+    assert vm1.host.ip == ipaddress.IPv4Address("192.168.50.1")
+
+    # Reserved server IPs from victor.yaml are skipped even when dns_servers is empty.
+    lan_host = add_host(
+        inv,
+        hostname="workstation",
+        zone="main",
+        mode="static",
+        reserved_ips=[ipaddress.IPv4Address("192.168.0.2"), ipaddress.IPv4Address("192.168.0.3")],
+    )
+    assert lan_host.host.ip == ipaddress.IPv4Address("192.168.0.4")
+
+    summary = compute_subnet_summary(inv, reserved_ips=[ipaddress.IPv4Address("192.168.0.2")])
+    assert (
+        summary.assigned_host_ips == 1
+    )  # vm1 in 192.168.50/24 does not reduce 192.168.0/23 count

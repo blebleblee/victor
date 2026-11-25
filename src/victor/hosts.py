@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from victor.allocator import find_room_for_ip, suggest_next_ip
@@ -50,6 +51,7 @@ def _validate_candidate_ip(
     *,
     mode: HostMode = "reserved",
     exclude_host: HostEntry | None = None,
+    reserved_ips: Iterable[ipaddress.IPv4Address] | None = None,
 ) -> list[str]:
     allowed_nets = inventory.network.allowed_host_networks()
     matched_net = next((net for net in allowed_nets if ip in net), None)
@@ -79,8 +81,9 @@ def _validate_candidate_ip(
                 f"IP {ip} is already assigned to '{other.hostname}' ({other.zone})."
             )
 
-    if inventory.network.gateway == ip or ip in inventory.network.dns_servers:
-        warnings.append(f"IP {ip} matches configured gateway/DNS server address.")
+    reserved_set = set(reserved_ips or ())
+    if inventory.network.gateway == ip or ip in inventory.network.dns_servers or ip in reserved_set:
+        warnings.append(f"IP {ip} matches configured gateway/DNS/server address.")
 
     return warnings
 
@@ -123,6 +126,7 @@ def add_host(
     status: HostStatus = "active",
     description: str = "",
     aliases: list[str] | None = None,
+    reserved_ips: Iterable[ipaddress.IPv4Address] | None = None,
 ) -> HostMutationResult:
     """Add a new host to the inventory, auto-allocating an IP if needed."""
     clean_room = room.strip().lower() if room else None
@@ -138,7 +142,9 @@ def add_host(
     assigned_ip = ip
 
     if assigned_ip is not None:
-        warnings.extend(_validate_candidate_ip(inventory, assigned_ip, mode=mode))
+        warnings.extend(
+            _validate_candidate_ip(inventory, assigned_ip, mode=mode, reserved_ips=reserved_ips)
+        )
         if clean_room is not None:
             r = inventory.rooms[clean_room]
             if not (int(r.start_ip) <= int(assigned_ip) <= int(r.end_ip)):
@@ -149,7 +155,12 @@ def add_host(
         else:
             clean_room = find_room_for_ip(inventory, assigned_ip)
     elif mode in ("static", "reserved") and status != "pending":
-        alloc = suggest_next_ip(inventory, room_id=clean_room)
+        alloc = suggest_next_ip(
+            inventory,
+            room_id=clean_room,
+            zone=effective_zone,
+            reserved_ips=reserved_ips,
+        )
         assigned_ip = alloc.ip
         overflow = alloc.overflow
         if alloc.warning:
@@ -193,6 +204,7 @@ def assign_host(
     mac: str | None = None,
     mode: HostMode | None = None,
     description: str | None = None,
+    reserved_ips: Iterable[ipaddress.IPv4Address] | None = None,
 ) -> HostMutationResult:
     """Update room, IP, MAC, or mode for an existing host."""
     host = find_host(inventory, hostname, zone=zone)
@@ -226,11 +238,20 @@ def assign_host(
         host.description = description
 
     if ip is not None:
-        warnings.extend(_validate_candidate_ip(inventory, ip, mode=host.mode, exclude_host=host))
+        warnings.extend(
+            _validate_candidate_ip(
+                inventory, ip, mode=host.mode, exclude_host=host, reserved_ips=reserved_ips
+            )
+        )
         _release_dynamic_ip_holders(inventory, ip, mode=host.mode, exclude_host=host)
         host.ip = ip
     elif auto_ip:
-        alloc = suggest_next_ip(inventory, room_id=host.room)
+        alloc = suggest_next_ip(
+            inventory,
+            room_id=host.room,
+            zone=host.zone,
+            reserved_ips=reserved_ips,
+        )
         host.ip = alloc.ip
         overflow = alloc.overflow
         if alloc.warning:
@@ -260,6 +281,7 @@ def promote_host(
     room: str | None = None,
     ip: ipaddress.IPv4Address | None = None,
     mode: HostMode = "reserved",
+    reserved_ips: Iterable[ipaddress.IPv4Address] | None = None,
 ) -> HostMutationResult:
     """Promote a `pending` (or `offline`) host to `active`, allocating an IP if needed."""
     host = find_host(inventory, hostname, zone=zone)
@@ -290,6 +312,7 @@ def promote_host(
         ip=ip,
         auto_ip=need_auto_ip,
         mode=mode,
+        reserved_ips=reserved_ips,
     )
 
 

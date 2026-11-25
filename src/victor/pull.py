@@ -285,7 +285,11 @@ def _pull_single_server(
                     if inc_path not in seen and not _should_skip_remote_file(inc_path):
                         seen.add(inc_path)
                         pending.append(inc_path)
-                for z in parsed_named.zones.values():
+                seen_zones = [
+                    *parsed_named.zones.values(),
+                    *(z for vz in parsed_named.view_zones.values() for z in vz.values()),
+                ]
+                for z in seen_zones:
                     if z.file:
                         z_path = resolve_bind_zone_path(z.file, base_dir_for_zones)
                         if z_path not in seen and not _should_skip_remote_file(z_path):

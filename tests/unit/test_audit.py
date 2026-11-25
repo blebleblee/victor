@@ -423,20 +423,38 @@ def test_audit_dnssec_and_extra_hypervisor_zones(tmp_path: Path) -> None:
     assert by_id["live.bind.dnskey.home.arpa"].severity == "pass"
     assert not report.has_failures(strict=True)
 
-    # Now reference an undefined dnssec-policy without inline-signing and drop live key.
+    # Undefined dnssec-policy on dynamic zone (no inline-signing warning), static missing
+    # inline-signing warning, and built-in `none` policy recognized without warning.
     _write_snapshot_file(
         snap_root,
         "primary",
         "/etc/named.conf",
         """
         options { directory "/var/lib/named"; };
-        zone "home.arpa" IN {
+        zone "Home.Arpa" IN {
             type master;
             file "master/home.arpa.zone";
             allow-update { key "dhcp-key"; };
             dnssec-policy "missing-policy";
         };
+        zone "vmhost.home.arpa" IN {
+            type master;
+            file "master/vmhost.home.arpa.zone";
+            dnssec-policy "default";
+        };
+        zone "lab.home.arpa" IN {
+            type master;
+            file "master/lab.home.arpa.zone";
+            dnssec-policy "none";
+        };
         """,
+    )
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/var/lib/named/master/home.arpa.zone",
+        "$TTL 1D\n@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )\n"
+        "  IN NS ns1.home.arpa.\n$GENERATE 10-12 host-$ A 192.168.0.$\n",
     )
     bad_report = audit_workspace(
         cfg,
@@ -446,7 +464,12 @@ def test_audit_dnssec_and_extra_hypervisor_zones(tmp_path: Path) -> None:
     )
     bad_by_id = {f.check_id: f for f in bad_report.findings}
     assert bad_by_id["bind.zone.home.arpa.dnssec_policy"].severity == "fail"
-    assert bad_by_id["bind.zone.home.arpa.inline_signing"].severity == "warn"
+    assert "bind.zone.home.arpa.inline_signing" not in bad_by_id
+    assert bad_by_id["bind.zone.vmhost.home.arpa.dnssec_policy"].severity == "pass"
+    assert bad_by_id["bind.zone.vmhost.home.arpa.inline_signing"].severity == "warn"
+    assert bad_by_id["bind.zone.lab.home.arpa.dnssec_policy"].severity == "pass"
+    assert "bind.zone.lab.home.arpa.inline_signing" not in bad_by_id
+    assert bad_by_id["bind.zonefile.home.arpa.warnings"].severity == "warn"
     assert bad_by_id["live.bind.dnssec_keys.home.arpa"].severity == "fail"
 
 
@@ -525,6 +548,7 @@ bad IN A not_an_ip
     assert by_pair[("secondary", "adguard.forwarders")].severity == "fail"
     assert by_pair[("primary", "bind.zone.0.168.192.in-addr.arpa.type")].severity == "fail"
     assert by_pair[("primary", "bind.zone.home.arpa.transfer_acl")].severity == "warn"
+    assert by_pair[("primary", "bind.zone.home.arpa.inline_signing")].severity == "warn"
     assert by_pair[("primary", "bind.zone.home.arpa.notify")].severity == "info"
     assert by_pair[("primary", "bind.zone.home.arpa.ddns")].severity == "warn"
     assert by_pair[("primary", "bind.zonefile.home.arpa.soa")].severity == "fail"

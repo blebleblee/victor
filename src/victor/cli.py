@@ -569,9 +569,10 @@ def room_list(
     ),
 ) -> None:
     """List rooms and inspect /23 IP utilization."""
-    _, _, inv = _load_workspace_and_inventory(config)
-    summary = compute_subnet_summary(inv)
-    stats = compute_room_utilization(inv)
+    cfg, _, inv = _load_workspace_and_inventory(config)
+    srv_ips = cfg.server_ipv4_addresses()
+    summary = compute_subnet_summary(inv, reserved_ips=srv_ips)
+    stats = compute_room_utilization(inv, reserved_ips=srv_ips)
     overlaps = detect_room_overlaps(inv)
 
     table = Table(title=f"Rooms & IP Blocks ({summary.subnet_cidr})")
@@ -716,9 +717,16 @@ def room_next_ip(
     ),
 ) -> None:
     """Suggest the next free IP address for a room."""
-    _, _, inv = _load_workspace_and_inventory(config)
+    cfg, _, inv = _load_workspace_and_inventory(config)
+    clean_room = room_id.strip().lower()
+    room_def = inv.rooms.get(clean_room)
     try:
-        alloc = suggest_next_ip(inv, room_id=room_id.strip().lower())
+        alloc = suggest_next_ip(
+            inv,
+            room_id=clean_room,
+            zone=room_def.default_zone if room_def is not None else None,
+            reserved_ips=cfg.server_ipv4_addresses(),
+        )
     except AllocationError as exc:
         console.print(f"[red]Allocation error:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -801,7 +809,7 @@ def host_add(
     ),
 ) -> None:
     """Add a host to inventory, auto-picking the next free IP in its room when omitted."""
-    _, inv_dir, inv = _load_workspace_and_inventory(config)
+    cfg, inv_dir, inv = _load_workspace_and_inventory(config)
     parsed_ip = _parse_ipv4_opt(ip)
 
     try:
@@ -815,6 +823,7 @@ def host_add(
             mode=mode,
             status=status,
             description=description,
+            reserved_ips=cfg.server_ipv4_addresses(),
         )
         save_inventory(inv, inv_dir)
     except (HostOperationError, AllocationError, ValueError) as exc:
@@ -847,7 +856,7 @@ def host_assign(
     ),
 ) -> None:
     """Assign or update a host's room, IP, MAC, or mode."""
-    _, inv_dir, inv = _load_workspace_and_inventory(config)
+    cfg, inv_dir, inv = _load_workspace_and_inventory(config)
     parsed_ip = _parse_ipv4_opt(ip)
 
     try:
@@ -860,6 +869,7 @@ def host_assign(
             auto_ip=auto_ip,
             mac=mac,
             mode=mode,
+            reserved_ips=cfg.server_ipv4_addresses(),
         )
         save_inventory(inv, inv_dir)
     except (HostOperationError, AllocationError, ValueError) as exc:
@@ -890,7 +900,7 @@ def host_promote(
     ),
 ) -> None:
     """Promote a `pending` host to `active` and allocate an IP if needed."""
-    _, inv_dir, inv = _load_workspace_and_inventory(config)
+    cfg, inv_dir, inv = _load_workspace_and_inventory(config)
     parsed_ip = _parse_ipv4_opt(ip)
 
     try:
@@ -901,6 +911,7 @@ def host_promote(
             room=room,
             ip=parsed_ip,
             mode=mode,
+            reserved_ips=cfg.server_ipv4_addresses(),
         )
         save_inventory(inv, inv_dir)
     except (HostOperationError, AllocationError, ValueError) as exc:
