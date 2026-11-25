@@ -228,6 +228,7 @@ def _pull_single_server(
         if server.paths.dhcpd_include:
             dhcp_files.add(server.paths.dhcpd_include)
         bind_conf_files: set[str] = {server.paths.named_conf}
+        named_directory: str | None = None
 
         while pending:
             remote_path = pending.popleft()
@@ -243,6 +244,9 @@ def _pull_single_server(
 
             decoded_text = data.decode("utf-8", errors="replace")
             is_dhcp = remote_path in dhcp_files
+            is_bind_conf = remote_path in bind_conf_files or remote_path.startswith(
+                server.paths.named_include_dir.rstrip("/") + "/"
+            )
             if is_dhcp:
                 parsed_dhcp = parse_dhcpd_conf(
                     decoded_text,
@@ -253,10 +257,11 @@ def _pull_single_server(
                     if inc_path not in seen and not _should_skip_remote_file(inc_path):
                         seen.add(inc_path)
                         pending.append(inc_path)
-            elif remote_path in bind_conf_files or remote_path.startswith(
-                server.paths.named_include_dir.rstrip("/") + "/"
-            ):
+            elif is_bind_conf:
                 parsed_named = parse_named_conf(decoded_text, source_path=remote_path)
+                if remote_path == server.paths.named_conf or named_directory is None:
+                    named_directory = parsed_named.directory
+                base_dir_for_zones = named_directory or parsed_named.directory
                 for inc_path in parsed_named.missing_includes:
                     bind_conf_files.add(inc_path)
                     if inc_path not in seen and not _should_skip_remote_file(inc_path):
@@ -264,12 +269,14 @@ def _pull_single_server(
                         pending.append(inc_path)
                 for z in parsed_named.zones.values():
                     if z.file:
-                        z_path = resolve_bind_zone_path(z.file, parsed_named.directory)
+                        z_path = resolve_bind_zone_path(z.file, base_dir_for_zones)
                         if z_path not in seen and not _should_skip_remote_file(z_path):
                             seen.add(z_path)
                             pending.append(z_path)
 
-            data, secret_count = _redact_inline_secrets(remote_path, data, force_redact=is_dhcp)
+            data, secret_count = _redact_inline_secrets(
+                remote_path, data, force_redact=(is_dhcp or is_bind_conf)
+            )
             if secret_count > 0:
                 snapshot.warnings.append(
                     f"Redacted {secret_count} inline secret(s) in {remote_path}."

@@ -382,7 +382,7 @@ def test_docker_validation_streams_tar_without_bind_mounts(
         if "named-checkconf -t /tmp/victor-stage" in cmd[-1]
     ]
     assert len(named_conf_runs) == 2
-    # Both primary AND secondary stage tarballs include named_data_dir subdirs (X1)
+    # Both primary AND secondary stage tarballs include named_data_dir subdirs.
     for _, names in named_conf_runs:
         assert "var/lib/named" in names
         assert "var/lib/named/master" in names

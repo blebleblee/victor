@@ -277,3 +277,7 @@ def test_inventory_rejects_unsafe_freeform_config_strings() -> None:
 
     with pytest.raises(ValueError, match="unsafe config token"):
         DhcpServiceSettings(ddns_key_name='bad"; key')
+
+    # Classless RFC 2317 reverse record owners containing `/` remain valid.
+    rec = ZoneExtraRecord(owner="0/26", rtype="NS", rdata="ns1.branch.example.")
+    assert rec.owner == "0/26"

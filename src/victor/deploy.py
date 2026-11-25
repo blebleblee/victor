@@ -944,13 +944,17 @@ def _backup_stage_and_validate_server(
         else:
             data_dir_q = shlex.quote(srv_cfg.paths.named_data_dir)
             inc_dir_q = shlex.quote(srv_cfg.paths.named_include_dir)
-            transport.run(
-                f"cp -p {data_dir_q}/K*.private {data_dir_q}/K*.key "
+            bak_dir_q = shlex.quote(key_bak_dir)
+            cp_res = transport.run(
+                f"for f in {data_dir_q}/K*.private {data_dir_q}/K*.key "
                 f"{data_dir_q}/K*.state {data_dir_q}/dsset-* "
-                f"{inc_dir_q}/*.key /etc/rndc.key "
-                f"{shlex.quote(key_bak_dir)}/ 2>/dev/null || true",
+                f"{inc_dir_q}/*.key /etc/rndc.key; do "
+                f'[ -e "$f" ] && (cp -p "$f" {bak_dir_q}/ || exit 1); done',
                 sudo=True,
             )
+            if cp_res.returncode != 0:
+                detail = (cp_res.stderr or cp_res.stdout).strip() or f"exit {cp_res.returncode}"
+                srv_res.warnings.append(f"Primary key backup failed in {key_bak_dir}: {detail}")
 
     zone_files: list[tuple[str, str]] = []
     for remote_path, data in payloads:
@@ -1201,12 +1205,6 @@ def deploy_workspace(
                     raise RuntimeError(f"[{srv_name}] Post-deploy smoke test failed: {details}")
 
             report.succeeded = True
-            for srv_name in active_servers:
-                _prune_old_backups(
-                    transports[srv_name],
-                    keep=backup_retention,
-                    warnings=report.servers[srv_name].warnings,
-                )
         except (Exception, KeyboardInterrupt) as exc:
             report.error = (
                 "Deployment interrupted by user (KeyboardInterrupt)"
@@ -1231,6 +1229,14 @@ def deploy_workspace(
             report.rolled_back = bool(swapped_servers) and all(
                 report.servers[s].rolled_back for s in swapped_servers
             )
+
+        if report.succeeded:
+            for srv_name in active_servers:
+                _prune_old_backups(
+                    transports[srv_name],
+                    keep=backup_retention,
+                    warnings=report.servers[srv_name].warnings,
+                )
     finally:
         for srv_name, frozen in frozen_by_server.items():
             cleanup_tr = transports.get(srv_name)

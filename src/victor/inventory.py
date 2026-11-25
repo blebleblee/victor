@@ -107,7 +107,7 @@ class ZoneExtraRecord(BaseModel):
     @field_validator("owner")
     @classmethod
     def validate_owner(cls, value: str) -> str:
-        return _validate_config_token(value, "owner")
+        return _validate_config_token(value, "owner", allow_slash=True)
 
     @field_validator("ttl")
     @classmethod

@@ -348,7 +348,7 @@ servers:
     monkeypatch.setattr("victor.cli.subprocess.run", _fail_git)
     assert runner.invoke(app, ["pull", "--config", str(cfg_path), "--commit"]).exit_code == 1
 
-    # Partial server failure exits 1 without --allow-partial and succeeds with it (W1).
+    # Partial server failure exits 1 without --allow-partial and succeeds with it.
     partial_pull = PullManifest(
         snapshot_id="20261124T200500Z",
         created_at="2026-11-24T20:05:00+00:00",

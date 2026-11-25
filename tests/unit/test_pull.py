@@ -301,7 +301,7 @@ def test_pull_handles_stat_timeout_per_file_and_per_server(tmp_path: Path) -> No
     assert (tmp_path / "snapshots" / manifest_1.snapshot_id / "manifest.json").is_file()
     assert not (tmp_path / "snapshots" / "LATEST").exists()
 
-    # Part 2: Server-level stat/listing failure on primary still pulls secondary cleanly (V1/V3).
+    # Part 2: Server-level stat/listing failure on primary still pulls secondary cleanly.
     class _ServerListTimeoutTransport(FakeTransport):
         def list_files_recursive(self, remote_dir: str) -> list[str]:
             raise TimeoutError(f"timed out listing {remote_dir}")
@@ -329,7 +329,7 @@ def test_pull_handles_stat_timeout_per_file_and_per_server(tmp_path: Path) -> No
     assert (sub_dir / "snapshots" / manifest_2.snapshot_id / "manifest.json").is_file()
     assert not (sub_dir / "snapshots" / "LATEST").exists()
 
-    # With allow_partial=True, LATEST advances to the partial snapshot (W1).
+    # With allow_partial=True, LATEST advances to the partial snapshot.
     manifest_partial = pull_snapshots(
         _sample_config(),
         base_dir=sub_dir,
@@ -529,3 +529,55 @@ def test_same_second_pull_and_key_backup_allocate_unique_dirs(tmp_path: Path) ->
     )
     assert kb1.backup_id == "20261125T090000Z"
     assert kb2.backup_id == "20261125T090000Z-2"
+
+
+def test_pull_redacts_all_named_includes_and_uses_root_directory(tmp_path: Path) -> None:
+    def factory(_server: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files={
+                "/etc/named.conf": (
+                    b'options { directory "/etc/bind"; };\n'
+                    b'include "/etc/named.conf.include";\n'
+                    b'include "/etc/named.keys";\n'
+                    b'include "/etc/bind/keys.inc";\n'
+                ),
+                "/etc/named.conf.include": (
+                    b'key "inc-tsig" { secret "LEAKED_INCLUDE"; };\n'
+                    b'zone "custom.arpa" { type master; file "master/custom.arpa.zone"; };\n'
+                ),
+                "/etc/named.keys": b'key "k1" { secret "LEAKED_KEYS"; };\n',
+                "/etc/bind/keys.inc": b'key "k2" { secret "LEAKED_INC"; };\n',
+                "/etc/bind/master/custom.arpa.zone": b"$TTL 1D\n",
+            },
+            dirs={"/etc/named.d": [], "/etc/bind": []},
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {
+            "servers": {
+                "primary": {
+                    "role": "primary",
+                    "host": "192.168.0.2",
+                    "paths": {"named_data_dir": "/etc/bind"},
+                }
+            }
+        }
+    )
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    snap = manifest.servers["primary"]
+    by_remote = {
+        f.remote_path: (tmp_path / "snapshots" / manifest.snapshot_id / f.local_rel_path).read_text(
+            encoding="utf-8"
+        )
+        for f in snap.files
+    }
+    assert "/etc/bind/master/custom.arpa.zone" in by_remote
+    for inc_path, leaked in (
+        ("/etc/named.conf.include", "LEAKED_INCLUDE"),
+        ("/etc/named.keys", "LEAKED_KEYS"),
+        ("/etc/bind/keys.inc", "LEAKED_INC"),
+    ):
+        assert inc_path in by_remote
+        assert leaked not in by_remote[inc_path]
+        assert "<REDACTED_BY_VICTOR>" in by_remote[inc_path]

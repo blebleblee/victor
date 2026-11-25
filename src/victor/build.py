@@ -101,9 +101,29 @@ class BuildManifest(BaseModel):
 
 
 def compute_build_input_hashes(config: VictorConfig, inventory: Inventory) -> tuple[str, str]:
-    """Compute deterministic SHA-256 hashes of normalized config and inventory inputs."""
+    """Compute deterministic SHA-256 hashes of build-significant config and inventory inputs."""
     cfg_json = json.dumps(config.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-    inv_json = json.dumps(inventory.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    inv_payload = {
+        "network": inventory.network.model_dump(mode="json"),
+        "rooms": {k: r.model_dump(mode="json") for k, r in sorted(inventory.rooms.items())},
+        "hosts": sorted(
+            [
+                [
+                    h.hostname,
+                    h.zone,
+                    str(h.ip) if h.ip is not None else None,
+                    h.mac,
+                    h.mode,
+                    h.status == "retired",
+                    list(h.aliases),
+                ]
+                for h in inventory.hosts
+                if h.mode in ("static", "reserved")
+            ],
+            key=lambda item: (str(item[0]), str(item[1]), str(item[2])),
+        ),
+    }
+    inv_json = json.dumps(inv_payload, sort_keys=True, separators=(",", ":"))
     return (
         hashlib.sha256(cfg_json.encode("utf-8")).hexdigest(),
         hashlib.sha256(inv_json.encode("utf-8")).hexdigest(),
@@ -578,7 +598,7 @@ def _run_native_or_docker_validators(
                 inventory=inventory,
             )
             # named-checkconf -t validates `directory` (`named_data_dir`) and subdirs even when
-            # secondary servers ship no pre-populated zone files in the stage tree (X1).
+            # secondary servers ship no pre-populated zone files in the stage tree.
             data_rel = server_cfg.paths.named_data_dir.lstrip("/")
             (srv_stage / data_rel / "master").mkdir(parents=True, exist_ok=True)
             (srv_stage / data_rel / "slave").mkdir(parents=True, exist_ok=True)

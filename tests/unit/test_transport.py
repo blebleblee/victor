@@ -113,7 +113,7 @@ def test_paramiko_transport_strict_host_keys_and_sudo_sftp_fallbacks(
     assert tr.file_exists("/etc/named.conf") is True
     assert tr.read_bytes("/etc/named.conf") == b"secret-named-conf"
     assert tr.list_files_recursive("/etc/named.d") == ["/etc/named.d/zones.conf"]
-    # Verify streams are drained BEFORE recv_exit_status() (prevents SSH window hang, N5)
+    # Verify streams are drained BEFORE recv_exit_status() to prevent SSH window hang.
     assert events[:3] == ["stream.read", "stream.read", "recv_exit_status"]
     assert all(t == 42.0 for t in timeouts_seen)
     assert sftp_timeouts == [42.0]
@@ -171,7 +171,7 @@ def test_file_exists_and_is_dir_only_treat_enoent_as_missing(
     assert tr.file_exists("/etc/missing") is False
     assert tr.is_dir("/etc/missing-dir") is False
 
-    # TimeoutError and non-ENOENT OSErrors must propagate (U1)
+    # TimeoutError and non-ENOENT OSErrors must propagate.
     for err in (TimeoutError("sftp stat timed out"), OSError(errno.EIO, "i/o failure")):
         fake_sftp.exc = err
         with pytest.raises(OSError):
@@ -259,18 +259,18 @@ def test_sudo_path_check_distinguishes_missing_from_refusal_and_list_errors(
 
     tr = ParamikoTransport(ServerConfig(role="primary", host="192.168.0.2", use_sudo=True))
 
-    # Explicit N from sudo test -e returns False (V2)
+    # Explicit N from sudo test -e returns False.
     cmd_reply = (0, b"N\n", b"")
     assert tr.file_exists("/etc/nonexistent") is False
 
-    # Sudo refusal (exit 1, no marker) raises OSError instead of looking missing (V2)
+    # Sudo refusal (exit 1, no marker) raises OSError instead of looking missing.
     cmd_reply = (1, b"", b"sudo: a password is required")
     with pytest.raises(OSError, match="sudo test -e failed"):
         tr.file_exists("/etc/named.conf")
     with pytest.raises(OSError, match="sudo test -d failed"):
         tr.is_dir("/root/named.d")
 
-    # list_files_recursive: ENOENT -> []; timeout or failed sudo find -> raises OSError (V3)
+    # list_files_recursive: ENOENT -> []; timeout or failed sudo find -> raises OSError.
     listdir_mode = "enoent"
     assert tr.list_files_recursive("/etc/named.d") == []
 

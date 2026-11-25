@@ -59,7 +59,7 @@ ln -s "python${PY_VER}" "$BUNDLE_ROOT/venv/bin/python3"
 ln -s "python${PY_VER}" "$BUNDLE_ROOT/venv/bin/python"
 
 # Use `python -I` + `site.addsitedir` instead of exporting PYTHONHOME/PYTHONPATH so
-# child tools (git, ssh, ProxyCommand scripts, nmap, docker) inherit a clean env (X2, R2).
+# child tools (git, ssh, ProxyCommand scripts, nmap, docker) inherit a clean env.
 cat << EOF > "$BUNDLE_ROOT/bin/victor"
 #!/bin/sh
 set -eu
