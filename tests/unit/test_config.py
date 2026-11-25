@@ -18,9 +18,23 @@ def test_example_config_is_valid_sles15_template(tmp_path: Path) -> None:
     assert cfg.network.subnet_cidr == "192.168.0.0/23"
     assert cfg.servers["primary"].paths.named_conf == "/etc/named.conf"
     assert cfg.servers["primary"].paths.dhcpd_conf == "/etc/dhcpd.conf"
+    assert cfg.servers["primary"].paths.dhcpd_include is None
     assert cfg.servers["primary"].paths.dhcpd_leases == "/var/lib/dhcp/db/dhcpd.leases"
     assert cfg.servers["primary"].command_timeout == 60.0
     assert cfg.servers["secondary"].role == "secondary"
+
+    custom_cfg = VictorConfig.model_validate(
+        {
+            "servers": {
+                "primary": {
+                    "role": "primary",
+                    "host": "192.168.0.2",
+                    "paths": {"dhcpd_include": "/etc/dhcpd.static"},
+                }
+            }
+        }
+    )
+    assert custom_cfg.servers["primary"].paths.dhcpd_include == "/etc/dhcpd.static"
 
 
 @pytest.mark.parametrize("bad_name", [".", "..", "a/b", "host.name"])

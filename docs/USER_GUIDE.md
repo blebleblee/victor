@@ -80,7 +80,7 @@ victor doctor --config victor.yaml
 
 ## 3. Pull Live Configs & Audit Current Wiring
 
-Pull a safe snapshot from both servers (Victor automatically runs `rndc freeze`/`thaw` around primary DDNS zones, skips `.jnl`/`.key`/`*tsig*` files, and scrubs inline `secret ...;` values). Connecting as a non-root user with `use_sudo: false` will fail with pull errors/warnings on root-only paths rather than silently treating them as missing:
+Pull a safe snapshot from both servers (Victor automatically runs `rndc freeze`/`thaw` around primary DDNS zones, follows `dhcpd.conf` `include` files, skips `.jnl`/`.key`/`.private`/`.state`/`.jbk`/`.signed`/`*tsig*` files, and scrubs inline `secret ...;` values). Connecting as a non-root user with `use_sudo: false` will fail with pull errors/warnings on root-only paths rather than silently treating them as missing:
 
 ```bash
 victor pull --commit

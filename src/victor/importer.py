@@ -79,6 +79,19 @@ def _fqdn_owner(fqdn: str, origin: str) -> str:
     return f"{clean_fqdn}."
 
 
+def _direct_zone_child_label(fqdn: str, domain: str) -> str | None:
+    """Return normalized label when `fqdn` is an immediate child of `domain`."""
+    clean_fqdn = fqdn.strip().lower().rstrip(".")
+    clean_domain = domain.strip().lower().rstrip(".")
+    suffix = f".{clean_domain}"
+    if not clean_fqdn.endswith(suffix):
+        return None
+    rel = clean_fqdn[: -len(suffix)]
+    if not rel or "." in rel:
+        return None
+    return _normalize_label(rel, domain)
+
+
 def _build_zone_settings(
     *,
     domain: str,
@@ -369,14 +382,8 @@ def import_snapshot_to_inventory(
                     result.extra_records += 1
                     continue
 
-                simple_label = _normalize_label(rec.owner, domain)
-                is_simple = (
-                    rec.owner != "@"
-                    and "." not in rec.owner.rstrip(".")
-                    and rec.fqdn == f"{rec.owner.rstrip('.')}.{domain}"
-                    and simple_label is not None
-                )
-                if addr not in subnet or not is_simple or simple_label is None:
+                simple_label = _direct_zone_child_label(rec.fqdn, domain)
+                if addr not in subnet or simple_label is None:
                     zone_settings[z_key].extra_records.append(
                         ZoneExtraRecord(
                             owner=_fqdn_owner(rec.fqdn, domain),
@@ -423,13 +430,16 @@ def import_snapshot_to_inventory(
                 hosts_by_key[(simple_label, z_key)] = static_entry
                 result.static_hosts += 1
             elif rec.rtype == "CNAME":
-                alias_label = _normalize_label(rec.owner, domain)
-                target_label = _normalize_label(rec.rdata, domain)
+                alias_label = _direct_zone_child_label(rec.fqdn, domain)
+                raw_target = rec.rdata.strip().rstrip(".")
+                target_label = (
+                    _direct_zone_child_label(raw_target, domain)
+                    if "." in raw_target
+                    else _normalize_label(raw_target, domain)
+                )
                 target_host = hosts_by_key.get((target_label, z_key)) if target_label else None
                 if (
                     alias_label is not None
-                    and "." not in rec.owner.rstrip(".")
-                    and rec.fqdn == f"{rec.owner.rstrip('.')}.{domain}"
                     and target_host is not None
                     and alias_label != target_host.hostname
                     and alias_label not in target_host.aliases

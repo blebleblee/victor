@@ -337,3 +337,69 @@ def test_pull_handles_stat_timeout_per_file_and_per_server(tmp_path: Path) -> No
     assert (sub_dir / "snapshots" / "LATEST").read_text(encoding="utf-8").strip() == (
         manifest_partial.snapshot_id
     )
+
+
+def test_pull_follows_dhcpd_includes_and_skips_dnssec_private_artifacts(tmp_path: Path) -> None:
+    def factory(server: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files={
+                "/etc/named.conf": b'options { directory "/var/lib/named"; };\n',
+                "/etc/dhcpd.conf": (
+                    b'include "/etc/rndc.key";\n'
+                    b'include "/etc/dhcpd.static";\n'
+                    b"subnet 192.168.0.0 netmask 255.255.254.0 {}\n"
+                ),
+                "/etc/dhcpd.static": (
+                    b'key "inc-secret" { secret "SHOULD_BE_REDACTED"; };\n'
+                    b"host nas {\n"
+                    b"  hardware ethernet aa:bb:cc:dd:ee:10;\n"
+                    b"  fixed-address 192.168.0.10;\n"
+                    b"}\n"
+                ),
+                "/etc/rndc.key": b'secret "DO_NOT_PULL";\n',
+                "/var/lib/named/example.home": b"$TTL 1D\n",
+                "/var/lib/named/example.home.signed": b"signed-data",
+                "/var/lib/named/example.home.jbk": b"jbk-data",
+                "/var/lib/named/Kexample.home.+013+21026.private": b"PRIVATE_KEY_MATERIAL",
+                "/var/lib/named/Kexample.home.+013+21026.state": b"state-data",
+            },
+            dirs={
+                "/etc/named.d": [],
+                "/var/lib/named": [
+                    "/var/lib/named/example.home",
+                    "/var/lib/named/example.home.signed",
+                    "/var/lib/named/example.home.jbk",
+                    "/var/lib/named/Kexample.home.+013+21026.private",
+                    "/var/lib/named/Kexample.home.+013+21026.state",
+                ],
+            },
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    snap = manifest.servers["primary"]
+    pulled_paths = {f.remote_path for f in snap.files}
+
+    # DHCP include pulled and redacted; rndc.key and DNSSEC private/signed files skipped.
+    assert "/etc/dhcpd.static" in pulled_paths
+    assert "/var/lib/named/example.home" in pulled_paths
+    for forbidden in (
+        "/etc/rndc.key",
+        "/var/lib/named/example.home.signed",
+        "/var/lib/named/example.home.jbk",
+        "/var/lib/named/Kexample.home.+013+21026.private",
+        "/var/lib/named/Kexample.home.+013+21026.state",
+    ):
+        assert forbidden not in pulled_paths
+
+    static_entry = next(f for f in snap.files if f.remote_path == "/etc/dhcpd.static")
+    static_text = (
+        tmp_path / "snapshots" / manifest.snapshot_id / static_entry.local_rel_path
+    ).read_text(encoding="utf-8")
+    assert "SHOULD_BE_REDACTED" not in static_text
+    assert "<REDACTED_BY_VICTOR>" in static_text
+    assert "host nas" in static_text
+    assert any("Skipped 1 DNSSEC private key file(s)" in w for w in snap.warnings)

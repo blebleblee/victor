@@ -7,6 +7,7 @@ import hashlib
 import posixpath
 import re
 import shlex
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,12 +16,24 @@ import paramiko
 from pydantic import BaseModel, Field
 
 from victor.config import ServerConfig, VictorConfig
+from victor.parsers.dhcpd import parse_dhcpd_conf
 from victor.transport import ParamikoTransport, RemoteTransport
 
 TransportFactory = Callable[[ServerConfig], RemoteTransport]
 
-# Skip binary BIND journals, sockets, and private key material so secrets never enter Git snapshots.
-SKIP_SUFFIXES = (".jnl", ".key", ".pem", ".pid", ".sock")
+# Skip binary BIND journals, sockets, private key material, and inline-signed artifacts
+# so secrets and server-managed key state never enter Git snapshots.
+SKIP_SUFFIXES = (
+    ".jnl",
+    ".key",
+    ".pem",
+    ".pid",
+    ".sock",
+    ".private",
+    ".state",
+    ".jbk",
+    ".signed",
+)
 SKIP_FILENAMES = {"rndc.key", "dhcpd.key", "ddns.key"}
 _INLINE_SECRET_RE = re.compile(
     r'(\bsecret\s+)(?:"[^"\r\n]+"|[^\s;{}\r\n]+)(\s*;)',
@@ -64,10 +77,15 @@ def _should_skip_remote_file(remote_path: str) -> bool:
     return remote_path.endswith(SKIP_SUFFIXES)
 
 
-def _redact_inline_secrets(remote_path: str, data: bytes) -> tuple[bytes, int]:
+def _redact_inline_secrets(
+    remote_path: str, data: bytes, *, force_redact: bool = False
+) -> tuple[bytes, int]:
     """Scrub inline `secret "...";` values from pulled text configs before Git storage."""
     if not (
-        remote_path.endswith(".conf") or "/named.d/" in remote_path or "/dhcpd.d/" in remote_path
+        force_redact
+        or remote_path.endswith(".conf")
+        or "/named.d/" in remote_path
+        or "/dhcpd.d/" in remote_path
     ):
         return data, 0
     text = data.decode("utf-8", errors="replace")
@@ -122,6 +140,8 @@ def _collect_remote_targets(
         paths.dhcpd_conf,
         paths.dhcpd_sysconfig,
     ]
+    if paths.dhcpd_include:
+        candidates.append(paths.dhcpd_include)
 
     # SLES 15 chrooted dhcpd often places leases under /var/lib/dhcp/var/lib/dhcp/db/
     for lease_path in (paths.dhcpd_leases, "/var/lib/dhcp" + paths.dhcpd_leases):
@@ -138,10 +158,20 @@ def _collect_remote_targets(
     # Deduplicate while preserving deterministic order.
     seen: set[str] = set()
     ordered: list[str] = []
+    skipped_private = 0
     for item in candidates:
-        if item not in seen and not _should_skip_remote_file(item):
+        if _should_skip_remote_file(item):
+            if item.endswith(".private"):
+                skipped_private += 1
+            continue
+        if item not in seen:
             seen.add(item)
             ordered.append(item)
+    if skipped_private > 0:
+        warnings.append(
+            f"Skipped {skipped_private} DNSSEC private key file(s) under "
+            f"{paths.named_data_dir} (kept on server only)."
+        )
     return ordered
 
 
@@ -173,7 +203,15 @@ def _pull_single_server(
                 snapshot.warnings.append(f"Failed to freeze zone '{zone}': {detail}")
         snapshot.frozen_zones = list(frozen_zones)
 
-        for remote_path in _collect_remote_targets(transport, server, snapshot.warnings):
+        initial_targets = _collect_remote_targets(transport, server, snapshot.warnings)
+        pending: deque[str] = deque(initial_targets)
+        seen: set[str] = set(initial_targets)
+        dhcp_files: set[str] = {server.paths.dhcpd_conf}
+        if server.paths.dhcpd_include:
+            dhcp_files.add(server.paths.dhcpd_include)
+
+        while pending:
+            remote_path = pending.popleft()
             try:
                 if not transport.file_exists(remote_path):
                     snapshot.warnings.append(f"Missing remote file: {remote_path}")
@@ -182,7 +220,20 @@ def _pull_single_server(
             except (OSError, paramiko.SSHException) as exc:
                 snapshot.warnings.append(f"Could not read {remote_path}: {exc}")
                 continue
-            data, secret_count = _redact_inline_secrets(remote_path, data)
+
+            is_dhcp = remote_path in dhcp_files
+            if is_dhcp:
+                parsed_dhcp = parse_dhcpd_conf(
+                    data.decode("utf-8", errors="replace"),
+                    source_path=remote_path,
+                )
+                for inc_path in parsed_dhcp.missing_includes:
+                    dhcp_files.add(inc_path)
+                    if inc_path not in seen and not _should_skip_remote_file(inc_path):
+                        seen.add(inc_path)
+                        pending.append(inc_path)
+
+            data, secret_count = _redact_inline_secrets(remote_path, data, force_redact=is_dhcp)
             if secret_count > 0:
                 snapshot.warnings.append(
                     f"Redacted {secret_count} inline secret(s) in {remote_path}."

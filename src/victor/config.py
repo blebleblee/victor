@@ -20,6 +20,7 @@ class ServerPaths(BaseModel):
     named_include_dir: str = "/etc/named.d"
     named_data_dir: str = "/var/lib/named"
     dhcpd_conf: str = "/etc/dhcpd.conf"
+    dhcpd_include: str | None = None
     dhcpd_sysconfig: str = "/etc/sysconfig/dhcpd"
     dhcpd_leases: str = "/var/lib/dhcp/db/dhcpd.leases"
     named_service: str = "named.service"

@@ -16,8 +16,9 @@ All notable changes to Victor are documented in this file.
   - Added self-contained SLES 15.6 bundle & RPM packaging (`packaging/victor.spec` with `BuildArch: x86_64`, `%license`, and `%global __os_install_post %{nil}`, pinned `uv` + SHA-256 verification, `zypper` exit `106` / `container-suseconnect` handling, and isolated `python -I` + `site.addsitedir` launcher in `packaging/build-sles-bundle.sh`, `packaging/victor.sudoers`) and consolidated `.github/workflows/release.yml` into a single `release` job (no v4 artifact transfer required on Gitea) gated on `docker-integration` before publishing to Gitea Releases + Gitea's RPM package registry (`enable-cache: false` across CI/release).
   - Restricted `servers.<name>` (and stale manifest pruning) to safe directory identifiers (`^[A-Za-z0-9_-]+$`), and added `command_timeout` and `strict_host_key_checking` to `victor init` example configs.
   - Defaulted `ParamikoTransport` to `RejectPolicy` against system and `~/.ssh/known_hosts` (`strict_host_key_checking: true`), and added `~/.ssh/config` `ProxyCommand` support.
-- **Secret scrubbing (`src/victor/pull.py`, `src/victor/cli.py`):**
-  - Excluded `*tsig*`, `rndc.key`, `dhcpd.key`, `ddns.key`, `.key`, and `.pem` files from pulled snapshots and redacted both quoted and unquoted inline `secret ...;` values everywhere (including inside `#` comments and multiple keys per line) to `<REDACTED_BY_VICTOR>`.
+- **Secret scrubbing (`src/victor/pull.py`, `src/victor/cli.py`, `src/victor/config.py`, `src/victor/importer.py`):**
+  - Excluded `*tsig*`, `rndc.key`, `dhcpd.key`, `ddns.key`, `.key`, `.pem`, and BIND DNSSEC private/signed artifacts (`.private`, `.state`, `.jbk`, `.signed`) from pulled snapshots; followed `dhcpd.conf` `include` directives (and optional `ServerPaths.dhcpd_include`), and redacted both quoted and unquoted inline `secret ...;` values everywhere (including inside `#` comments, multiple keys per line, and included DHCP files) to `<REDACTED_BY_VICTOR>`.
+  - Fixed `victor import` to recognize canonicalized FQDN zone owners (`host.domain.`) for static `A` hosts and `CNAME` aliases alongside unqualified relative owners.
   - Updated `victor init` to generate a workspace `.gitignore` excluding key material, `.env*`, `victor.local.yaml`, and `generated/`.
 
 ### Fixed

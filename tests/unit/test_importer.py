@@ -207,3 +207,72 @@ subnet 192.168.0.0 netmask 255.255.254.0 {}
     assert (
         inv.network.zones["0.168.192.in-addr.arpa"].extra_records[0].rdata == "gateway.home.arpa."
     )
+
+
+def test_import_handles_fqdn_zone_owners_and_dhcpd_include(tmp_path: Path) -> None:
+    snap_id = "20261124T203148Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named").mkdir(parents=True)
+
+    (files / "etc" / "named.conf").write_text(
+        """options { directory "/var/lib/named"; };
+zone "example.home" { type master; file "/var/lib/named/example.home"; };
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "example.home").write_text(
+        """$TTL 86400
+example.home.        IN SOA  primary.example.home. root.primary.example.home. ( 2024124532 10800 3600 604800 86400 )
+                NS      primary.example.home.
+host1.example.home.  A       192.168.10.6
+primary.example.home.    A       192.168.10.2
+dns1.example.home.   CNAME   primary.example.home.
+vmhost.lab.example.home. A   192.168.50.1
+""",
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.conf").write_text(
+        """authoritative;
+ddns-update-style standard;
+subnet 192.168.10.0 netmask 255.255.254.0 {
+    option routers 192.168.10.1;
+}
+include "/etc/dhcpd.static";
+""",
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.static").write_text(
+        """host nas {
+    hardware ethernet aa:bb:cc:dd:ee:10;
+    fixed-address 192.168.10.10;
+}
+""",
+        encoding="utf-8",
+    )
+
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.10.0/23",
+                "main_domain": "example.home",
+                "lab_domain": "lab.example.home",
+                "ddns_zones": ["example.home"],
+            },
+            "servers": {"primary": {"role": "primary", "host": "192.168.10.2"}},
+        }
+    )
+
+    res = import_snapshot_to_inventory(cfg, base_dir=tmp_path)
+    assert res.reserved_hosts == 1
+    assert res.static_hosts == 2  # host1 + primary
+
+    inv = load_inventory(tmp_path / "inventory")
+    by_name = {(h.hostname, h.zone): h for h in inv.hosts}
+    assert ("nas", "main") in by_name
+    assert by_name[("host1", "main")].ip == ipaddress.IPv4Address("192.168.10.6")
+    assert by_name[("primary", "main")].aliases == ["dns1"]
+    assert [r.owner for r in inv.network.zones["main"].extra_records] == ["vmhost.lab.example.home."]
