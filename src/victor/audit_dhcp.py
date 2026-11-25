@@ -247,8 +247,27 @@ def audit_cluster_dhcp_parity(
     """Compare failover peers, dynamic pool ranges, and static reservations across servers."""
     p_peers = primary_dhcp.failover_peers
     s_peers = secondary_dhcp.failover_peers
+    has_pools = any(
+        pool.ranges
+        for sub in (*primary_dhcp.subnets, *secondary_dhcp.subnets)
+        for pool in sub.pools
+    )
 
-    if not p_peers or not s_peers:
+    if not p_peers and not s_peers and not has_pools:
+        findings.append(
+            AuditFinding(
+                check_id="dhcp.failover.configured",
+                category="dhcp",
+                severity="pass",
+                server="cluster",
+                title="DHCP failover not needed (static reservations only)",
+                detail=(
+                    "Neither server defines dynamic DHCP pools; "
+                    "reservations stay synchronized without failover."
+                ),
+            )
+        )
+    elif not p_peers or not s_peers:
         findings.append(
             AuditFinding(
                 check_id="dhcp.failover.configured",

@@ -14,7 +14,7 @@ All notable changes to Victor are documented in this file.
 - **DNSSEC audit & extra-zone IP allocation (`src/victor/audit_bind.py`, `src/victor/allocator.py`, `src/victor/hosts.py`, `src/victor/inventory.py`, `src/victor/config.py`, `src/victor/cli.py`):**
   - Updated DNSSEC audit rules to recognize built-in `dnssec-policy "none"`, treat `allow-update { none; };` as static rather than dynamic, check `inline-signing yes;` on static non-`none` zones rather than dynamic DDNS zones, and trigger `legacy_dnskey` on skipped legacy key zone `$INCLUDE` files.
   - Wired extra-zone routed subnets, `victor room add --zone <extra>` zone preservation/bounds, and `victor.yaml` server IPv4 reservations into host allocation, room summaries, and CLI commands.
-  - Omitted ISC DHCP `failover peer` declarations during `victor build` when no dynamic DHCP pools are configured (satisfying `dhcpd -t` sanity checks).
+  - Omitted ISC DHCP `failover peer` declarations during `victor build` when no dynamic DHCP pools are configured (satisfying `dhcpd -t` sanity checks), and passed `dhcp.failover.configured` in `victor audit` (`src/victor/audit_dhcp.py`) when neither server defines dynamic pools.
 
 ## [0.2.0] - 2026-11-25
 

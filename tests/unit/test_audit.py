@@ -568,3 +568,66 @@ bad IN A not_an_ip
     assert by_pair[("primary", "runtime.services")].severity == "warn"
     assert by_pair[("primary", "runtime.adguard_socket")].severity == "warn"
     assert by_pair[("inventory", "inventory.network_drift")].severity == "warn"
+
+
+def test_build_then_audit_poolless_reservation_only_passes_failover_check(tmp_path: Path) -> None:
+    import ipaddress
+
+    from victor.build import build_configs
+    from victor.inventory import HostEntry, Inventory, NetworkInventory, save_inventory
+
+    cfg = _base_config()
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            gateway=ipaddress.IPv4Address("192.168.0.1"),
+            main_domain="home.arpa",
+            lab_domain="lab.home.arpa",
+            ddns_zones=["home.arpa", "lab.home.arpa"],
+        ),
+        hosts=[
+            HostEntry(
+                hostname="nas",
+                zone="main",
+                ip=ipaddress.IPv4Address("192.168.0.10"),
+                mac="aa:bb:cc:dd:ee:10",
+                mode="reserved",
+                status="active",
+            )
+        ],
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    build_configs(cfg, base_dir=tmp_path, validate=False)
+
+    snap_id = "20261125T141500Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True, exist_ok=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    for srv_name in ("primary", "secondary"):
+        src_dir = tmp_path / "generated" / srv_name
+        dst_dir = snaps / snap_id / srv_name / "files"
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for src_file in src_dir.rglob("*"):
+            if src_file.is_file():
+                rel = src_file.relative_to(src_dir)
+                target = dst_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(src_file.read_bytes())
+
+    report = audit_workspace(cfg, base_dir=tmp_path)
+    by_pair = {(f.server, f.check_id): f for f in report.findings}
+    assert by_pair[("cluster", "dhcp.failover.configured")].severity == "pass"
+    assert not any(f.category == "dhcp" and f.severity == "fail" for f in report.findings)
+
+    # Dynamic pools without failover still fail audit.
+    _write_snapshot_file(
+        snaps / snap_id,
+        "primary",
+        "/etc/dhcpd.conf",
+        "subnet 192.168.0.0 netmask 255.255.254.0 {\n"
+        "    pool { range 192.168.1.10 192.168.1.20; }\n"
+        "}\n",
+    )
+    pool_report = audit_workspace(cfg, base_dir=tmp_path)
+    pool_ids = {f.check_id: f for f in pool_report.findings}
+    assert pool_ids["dhcp.failover.configured"].severity == "fail"
