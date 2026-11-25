@@ -25,11 +25,14 @@ from victor.hosts import (
 )
 from victor.inventory import (
     DhcpServiceSettings,
+    DnssecPolicyConfig,
     DynamicPoolDef,
     HostEntry,
     Inventory,
     NetworkInventory,
     RoomDef,
+    ZoneExtraRecord,
+    ZoneSettings,
     load_inventory,
     save_inventory,
     validate_inventory_policies,
@@ -257,3 +260,20 @@ def test_zone_validation_network_bounds_and_dynamic_ip_reclaim() -> None:
     assert any("Reassigned IP 192.168.0.60" in w for w in res.warnings)
     dyn = next(h for h in inv.hosts if h.hostname == "ephemeral")
     assert dyn.ip is None
+
+
+def test_inventory_rejects_unsafe_freeform_config_strings() -> None:
+    with pytest.raises(ValueError, match="unsafe config token"):
+        ZoneExtraRecord(owner="bad owner;", rtype="A", rdata="192.168.0.5")
+
+    with pytest.raises(ValueError, match="newlines"):
+        ZoneExtraRecord(owner="txt1", rtype="TXT", rdata='"hello"\nevil IN A 1.2.3.4')
+
+    with pytest.raises(ValueError, match="Unclosed"):
+        DnssecPolicyConfig(statements=["keys {", "ksk lifetime unlimited;"])
+
+    with pytest.raises(ValueError, match="unsafe config token"):
+        ZoneSettings(name="home.arpa", nameservers=["ns1.home.arpa.; evil"])
+
+    with pytest.raises(ValueError, match="unsafe config token"):
+        DhcpServiceSettings(ddns_key_name='bad"; key')

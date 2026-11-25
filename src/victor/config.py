@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import posixpath
 import re
 from pathlib import Path
 from typing import Literal
@@ -11,6 +12,53 @@ import yaml
 from pydantic import BaseModel, Field, field_validator
 
 SAFE_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+SKIP_SUFFIXES = (
+    ".jnl",
+    ".key",
+    ".pem",
+    ".pid",
+    ".sock",
+    ".private",
+    ".state",
+    ".jbk",
+    ".signed",
+)
+SKIP_FILENAMES = {"rndc.key", "dhcpd.key", "ddns.key"}
+
+
+def is_secret_key_path(remote_path: str) -> bool:
+    """Return True for private key, TSIG, or DNSSEC signing key artifacts kept off Git."""
+    name = posixpath.basename(remote_path)
+    if name in SKIP_FILENAMES or "tsig" in name.lower():
+        return True
+    if name.startswith("K") and remote_path.endswith((".private", ".key", ".state")):
+        return True
+    if name.startswith("dsset-"):
+        return True
+    return remote_path.endswith((".key", ".pem", ".private"))
+
+
+def is_secret_or_artifact_path(remote_path: str) -> bool:
+    """Return True if a remote path is a secret key or binary BIND journal/runtime artifact."""
+    return is_secret_key_path(remote_path) or remote_path.endswith(SKIP_SUFFIXES)
+
+
+def reverse_subnets_for_cidr(subnet_cidr: str) -> list[tuple[str, ipaddress.IPv4Network]]:
+    """Return `(rev_origin, ipv4_network)` pairs covering `subnet_cidr` at /24 granularity."""
+    net = ipaddress.IPv4Network(subnet_cidr, strict=False)
+    if net.prefixlen < 24:
+        blocks = list(net.subnets(new_prefix=24))
+    elif net.prefixlen > 24:
+        blocks = [net.supernet(new_prefix=24)]
+    else:
+        blocks = [net]
+
+    results: list[tuple[str, ipaddress.IPv4Network]] = []
+    for block in blocks:
+        octets = str(block.network_address).split(".")
+        rev_origin = f"{octets[2]}.{octets[1]}.{octets[0]}.in-addr.arpa"
+        results.append((rev_origin, block))
+    return results
 
 
 class ServerPaths(BaseModel):

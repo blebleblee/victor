@@ -22,7 +22,14 @@ from jinja2 import Environment, PackageLoader
 from pydantic import BaseModel, Field
 
 from victor.audit import resolve_snapshot_id
-from victor.config import SAFE_SERVER_NAME_RE, ServerConfig, VictorConfig
+from victor.config import (
+    SAFE_SERVER_NAME_RE,
+    ServerConfig,
+    VictorConfig,
+)
+from victor.config import (
+    reverse_subnets_for_cidr as reverse_subnets_for_cidr,
+)
 from victor.inventory import (
     HostEntry,
     Inventory,
@@ -153,24 +160,6 @@ def _resolve_server_ip(
         f"Cannot determine LAN IPv4 for server '{server_name}' (host='{server_cfg.host}'). "
         f"Set `servers.{server_name}.ip` in victor.yaml."
     )
-
-
-def reverse_subnets_for_cidr(subnet_cidr: str) -> list[tuple[str, ipaddress.IPv4Network]]:
-    """Return `(rev_origin, ipv4_network)` pairs covering `subnet_cidr` at /24 granularity."""
-    net = ipaddress.IPv4Network(subnet_cidr, strict=False)
-    if net.prefixlen < 24:
-        blocks = list(net.subnets(new_prefix=24))
-    elif net.prefixlen > 24:
-        blocks = [net.supernet(new_prefix=24)]
-    else:
-        blocks = [net]
-
-    results: list[tuple[str, ipaddress.IPv4Network]] = []
-    for block in blocks:
-        octets = str(block.network_address).split(".")
-        rev_origin = f"{octets[2]}.{octets[1]}.{octets[0]}.in-addr.arpa"
-        results.append((rev_origin, block))
-    return results
 
 
 def next_soa_serial(

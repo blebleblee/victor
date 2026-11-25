@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import posixpath
 import re
 import shlex
 from collections import deque
@@ -15,31 +14,42 @@ from pathlib import Path
 import paramiko
 from pydantic import BaseModel, Field
 
-from victor.config import ServerConfig, VictorConfig
+from victor.config import (
+    ServerConfig,
+    VictorConfig,
+    is_secret_key_path,
+    is_secret_or_artifact_path,
+)
 from victor.parsers.bind import parse_named_conf, resolve_bind_zone_path
 from victor.parsers.dhcpd import parse_dhcpd_conf
 from victor.transport import ParamikoTransport, RemoteTransport
 
 TransportFactory = Callable[[ServerConfig], RemoteTransport]
-
-# Skip binary BIND journals, sockets, private key material, and inline-signed artifacts
-# so secrets and server-managed key state never enter Git snapshots.
-SKIP_SUFFIXES = (
-    ".jnl",
-    ".key",
-    ".pem",
-    ".pid",
-    ".sock",
-    ".private",
-    ".state",
-    ".jbk",
-    ".signed",
-)
-SKIP_FILENAMES = {"rndc.key", "dhcpd.key", "ddns.key"}
 _INLINE_SECRET_RE = re.compile(
     r'(\bsecret\s+)(?:"[^"\r\n]+"|[^\s;{}\r\n]+)(\s*;)',
     re.IGNORECASE,
 )
+
+
+def _allocate_unique_timestamp_dir(
+    parent: Path,
+    base_timestamp: str,
+    *,
+    mode: int | None = None,
+) -> tuple[str, Path]:
+    """Atomically create `parent/<timestamp>` (appending `-2`, `-3` on same-second collisions)."""
+    parent.mkdir(parents=True, exist_ok=True)
+    suffix = 1
+    while True:
+        candidate_id = base_timestamp if suffix == 1 else f"{base_timestamp}-{suffix}"
+        target = parent / candidate_id
+        try:
+            target.mkdir(parents=False, exist_ok=False)
+            if mode is not None:
+                target.chmod(mode)
+            return candidate_id, target
+        except FileExistsError:
+            suffix += 1
 
 
 class PulledFile(BaseModel):
@@ -82,10 +92,7 @@ class KeyBackupResult(BaseModel):
 
 
 def _should_skip_remote_file(remote_path: str) -> bool:
-    name = posixpath.basename(remote_path)
-    if name in SKIP_FILENAMES or "tsig" in name.lower():
-        return True
-    return remote_path.endswith(SKIP_SUFFIXES)
+    return is_secret_or_artifact_path(remote_path)
 
 
 def _redact_inline_secrets(
@@ -358,10 +365,9 @@ def pull_snapshots(
 ) -> PullManifest:
     """Pull BIND9, ISC DHCP, and runtime diagnostics from configured servers."""
     factory: TransportFactory = transport_factory or ParamikoTransport
-    timestamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    base_timestamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
     snapshots_base = base_dir / config.workspace.snapshots_dir
-    snapshot_root = snapshots_base / timestamp
-    snapshot_root.mkdir(parents=True, exist_ok=True)
+    timestamp, snapshot_root = _allocate_unique_timestamp_dir(snapshots_base, base_timestamp)
 
     targets = (
         {server_filter: config.servers[server_filter]}
@@ -414,14 +420,7 @@ def pull_snapshots(
 
 
 def _is_secret_key_path(remote_path: str) -> bool:
-    name = posixpath.basename(remote_path)
-    if name in SKIP_FILENAMES or "tsig" in name.lower():
-        return True
-    if name.startswith("K") and remote_path.endswith((".private", ".key", ".state")):
-        return True
-    if name.startswith("dsset-"):
-        return True
-    return remote_path.endswith((".key", ".pem", ".private"))
+    return is_secret_key_path(remote_path)
 
 
 def backup_dnssec_keys(
@@ -435,15 +434,13 @@ def backup_dnssec_keys(
 ) -> KeyBackupResult:
     """Back up DNSSEC private/state keys and TSIG/rndc keys outside Git (`chmod 0700/0600`)."""
     factory: TransportFactory = transport_factory or ParamikoTransport
-    timestamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    base_timestamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
     root_dir = (
         output_dir
         if output_dir is not None
         else Path.home() / ".local" / "share" / "victor" / "key-backups" / base_dir.resolve().name
     )
-    backup_dir = root_dir / timestamp
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backup_dir.chmod(0o700)
+    timestamp, backup_dir = _allocate_unique_timestamp_dir(root_dir, base_timestamp, mode=0o700)
 
     res = KeyBackupResult(backup_id=timestamp, backup_dir=backup_dir)
     if backup_dir.resolve().is_relative_to(base_dir.resolve()):

@@ -497,3 +497,35 @@ def test_pull_follows_named_conf_includes_outside_named_include_dir(tmp_path: Pa
     assert "/etc/named.conf.include" in pulled_paths
     assert "/var/lib/custom-zones/extra.arpa.zone" in pulled_paths
     assert "/etc/ddns.key" not in pulled_paths
+
+
+def test_same_second_pull_and_key_backup_allocate_unique_dirs(tmp_path: Path) -> None:
+    same_now = datetime(2026, 11, 25, 9, 0, 0, tzinfo=UTC)
+
+    def factory(_server: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files={
+                "/etc/named.conf": b'options { directory "/var/lib/named"; };\n',
+                "/etc/rndc.key": b"SECRET\n",
+            },
+            dirs={"/etc/named.d": [], "/var/lib/named": []},
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    snap1 = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory, now=same_now)
+    snap2 = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory, now=same_now)
+    assert snap1.snapshot_id == "20261125T090000Z"
+    assert snap2.snapshot_id == "20261125T090000Z-2"
+
+    key_out = tmp_path / "ext-keys"
+    kb1 = backup_dnssec_keys(
+        cfg, base_dir=tmp_path, output_dir=key_out, transport_factory=factory, now=same_now
+    )
+    kb2 = backup_dnssec_keys(
+        cfg, base_dir=tmp_path, output_dir=key_out, transport_factory=factory, now=same_now
+    )
+    assert kb1.backup_id == "20261125T090000Z"
+    assert kb2.backup_id == "20261125T090000Z-2"

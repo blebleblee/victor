@@ -22,6 +22,27 @@ ROOM_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
 HostMode = Literal["static", "reserved", "dynamic"]
 HostStatus = Literal["active", "pending", "offline", "retired"]
 ZoneKind = str
+_CONFIG_UNSAFE_CHARS_RE = re.compile(r"[\r\n\x00]")
+_TOKEN_UNSAFE_CHARS_RE = re.compile(r'[\s;{}\r\n\x00"]')
+
+
+def _validate_single_line(value: str, field_name: str) -> str:
+    if _CONFIG_UNSAFE_CHARS_RE.search(value):
+        raise ValueError(f"Field '{field_name}' cannot contain newlines or control characters.")
+    return value
+
+
+def _validate_config_token(value: str, field_name: str, *, allow_slash: bool = False) -> str:
+    cleaned = _validate_single_line(value.strip(), field_name)
+    if not cleaned:
+        raise ValueError(f"Field '{field_name}' cannot be empty.")
+    if _TOKEN_UNSAFE_CHARS_RE.search(cleaned):
+        raise ValueError(
+            f"Field '{field_name}' contains unsafe config token characters (whitespace/;/{{/}}/\")."
+        )
+    if not allow_slash and "/" in cleaned and field_name != "ttl":
+        raise ValueError(f"Field '{field_name}' cannot contain '/'.")
+    return cleaned
 
 
 class DynamicPoolDef(BaseModel):
@@ -57,6 +78,23 @@ class DhcpServiceSettings(BaseModel):
     ddns_key_include: str | None = None
     dynamic_pools: list[DynamicPoolDef] = Field(default_factory=list)
 
+    @field_validator("failover_peer_name")
+    @classmethod
+    def validate_failover_peer_name(cls, value: str) -> str:
+        return _validate_config_token(value, "failover_peer_name")
+
+    @field_validator("ddns_key_name")
+    @classmethod
+    def validate_ddns_key_name(cls, value: str | None) -> str | None:
+        return _validate_config_token(value, "ddns_key_name") if value is not None else None
+
+    @field_validator("ddns_key_include")
+    @classmethod
+    def validate_ddns_key_include(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_config_token(value, "ddns_key_include", allow_slash=True)
+
 
 class ZoneExtraRecord(BaseModel):
     """Non-host DNS record preserved in a zone (CNAME, MX, TXT, SRV, etc.)."""
@@ -66,11 +104,49 @@ class ZoneExtraRecord(BaseModel):
     rtype: str
     rdata: str
 
+    @field_validator("owner")
+    @classmethod
+    def validate_owner(cls, value: str) -> str:
+        return _validate_config_token(value, "owner")
+
+    @field_validator("ttl")
+    @classmethod
+    def validate_ttl(cls, value: str | None) -> str | None:
+        return _validate_config_token(value, "ttl") if value is not None else None
+
+    @field_validator("rtype")
+    @classmethod
+    def validate_rtype(cls, value: str) -> str:
+        return _validate_config_token(value, "rtype").upper()
+
+    @field_validator("rdata")
+    @classmethod
+    def validate_rdata(cls, value: str) -> str:
+        cleaned = _validate_single_line(value.strip(), "rdata")
+        if not cleaned:
+            raise ValueError("Field 'rdata' cannot be empty.")
+        return cleaned
+
 
 class DnssecPolicyConfig(BaseModel):
     """Named BIND9 `dnssec-policy` block stored in `inventory/network.yaml`."""
 
     statements: list[str] = Field(default_factory=list)
+
+    @field_validator("statements")
+    @classmethod
+    def validate_statements(cls, value: list[str]) -> list[str]:
+        depth = 0
+        cleaned: list[str] = []
+        for idx, stmt in enumerate(value):
+            _validate_single_line(stmt, f"statements[{idx}]")
+            depth += stmt.count("{") - stmt.count("}")
+            if depth < 0:
+                raise ValueError("Unbalanced '}' in dnssec-policy statements.")
+            cleaned.append(stmt)
+        if depth != 0:
+            raise ValueError("Unclosed '{' in dnssec-policy statements.")
+        return cleaned
 
 
 class ZoneSettings(BaseModel):
@@ -90,6 +166,28 @@ class ZoneSettings(BaseModel):
     key_directory: str | None = None
     inline_signing: bool = False
     extra_records: list[ZoneExtraRecord] = Field(default_factory=list)
+
+    @field_validator("name", "ttl")
+    @classmethod
+    def validate_zone_tokens(cls, value: str) -> str:
+        return _validate_config_token(value, "zone_setting")
+
+    @field_validator("primary_ns", "admin_email", "dnssec_policy")
+    @classmethod
+    def validate_optional_zone_tokens(cls, value: str | None) -> str | None:
+        return _validate_config_token(value, "zone_setting") if value is not None else None
+
+    @field_validator("key_directory")
+    @classmethod
+    def validate_key_directory(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_config_token(value, "key_directory", allow_slash=True)
+
+    @field_validator("nameservers")
+    @classmethod
+    def validate_nameservers(cls, value: list[str]) -> list[str]:
+        return [_validate_config_token(ns, "nameservers") for ns in value]
 
 
 class NetworkInventory(BaseModel):

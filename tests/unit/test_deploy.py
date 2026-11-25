@@ -1007,3 +1007,44 @@ def test_deploy_rejects_stale_manifest_and_mktemp_failure(tmp_path: Path) -> Non
                 s, files={"/etc/named.conf": b"// old\n"}
             ),
         )
+
+
+def test_deploy_unique_remote_id_and_backup_retention_pruning(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+    same_now = datetime(2026, 11, 25, 9, 0, 0, tzinfo=UTC)
+    transports: dict[str, FakeDeployTransport] = {}
+
+    class _RetentionTransport(FakeDeployTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            if command.startswith("ls -1 /var/backups/victor"):
+                return CommandResult(
+                    command,
+                    0,
+                    "20261120T000000Z\n20261124T000000Z\n20261125T090000Z\n20261125T090000Z-2\n",
+                    "",
+                )
+            return super().run(command, sudo=sudo)
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        files: dict[str, bytes] = {
+            "/etc/named.conf": b"// old\n",
+            "/var/backups/victor/20261125T090000Z/etc/named.conf": b"// existing same-sec\n",
+        }
+        tr = _RetentionTransport(srv, files=files)
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        auto_approve=True,
+        backup_retention=2,
+        transport_factory=factory,
+        now=same_now,
+    )
+    assert report.succeeded is True
+    assert report.deploy_id == "20261125T090000Z-2"
+    pri_cmds = transports["primary"].commands
+    assert any("rm -rf /var/backups/victor/20261120T000000Z" in c for c in pri_cmds)
+    assert any("rm -rf /var/backups/victor/20261124T000000Z" in c for c in pri_cmds)
+    assert not any("rm -rf /var/backups/victor/20261125T090000Z-2" in c for c in pri_cmds)

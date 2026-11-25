@@ -12,7 +12,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from victor.config import ServerConfig, VictorConfig
+from victor.config import (
+    ServerConfig,
+    VictorConfig,
+    is_secret_or_artifact_path,
+    reverse_subnets_for_cidr,
+)
 from victor.inventory import (
     inventory_dir_path,
     inventory_exists,
@@ -31,7 +36,6 @@ from victor.parsers.dhcpd import (
     DhcpHostReservation,
     parse_dhcpd_conf,
 )
-from victor.pull import SKIP_FILENAMES, SKIP_SUFFIXES
 from victor.transport import ParamikoTransport, RemoteTransport
 
 TransportFactory = Callable[[ServerConfig], RemoteTransport]
@@ -95,8 +99,7 @@ def resolve_snapshot_id(base_dir: Path, config: VictorConfig, snapshot_id: str |
 
 
 def _is_expected_skipped_include(path: str) -> bool:
-    name = path.rsplit("/", maxsplit=1)[-1]
-    return name in SKIP_FILENAMES or path.endswith(SKIP_SUFFIXES)
+    return is_secret_or_artifact_path(path)
 
 
 def _parse_sysconfig_env(content: str) -> dict[str, str]:
@@ -135,13 +138,10 @@ def _expected_reverse_zones(config: VictorConfig) -> list[str]:
     origins: list[str] = []
     for cidr in config.network.all_managed_cidrs():
         try:
-            net = ipaddress.IPv4Network(cidr, strict=False)
+            rev_pairs = reverse_subnets_for_cidr(cidr)
         except ValueError:
             continue
-        blocks = list(net.subnets(new_prefix=24)) if net.prefixlen < 24 else [net]
-        for block in blocks:
-            octets = str(block.network_address).split(".")
-            origin = f"{octets[2]}.{octets[1]}.{octets[0]}.in-addr.arpa"
+        for origin, _ in rev_pairs:
             if origin not in origins:
                 origins.append(origin)
     return origins
