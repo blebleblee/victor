@@ -59,6 +59,7 @@ class NamedConfig(BaseModel):
     zones: dict[str, BindZoneConfig] = Field(default_factory=dict)
     included_files: list[str] = Field(default_factory=list)
     missing_includes: list[str] = Field(default_factory=list)
+    unmodeled_statements: list[str] = Field(default_factory=list)
 
 
 class BindSoaRecord(BaseModel):
@@ -460,7 +461,9 @@ def parse_named_conf(
                     config.keys.append(key_name)
                 continue
 
-            # Skip other top-level statements (`acl`, `logging`, `controls`, etc.).
+            # Skip other top-level statements (`acl`, `logging`, `controls`, etc.) and record them.
+            if kw not in config.unmodeled_statements:
+                config.unmodeled_statements.append(kw)
             j = i + 1
             while j < n and tokens[j].kind not in ("lbrace", "semi"):
                 j += 1

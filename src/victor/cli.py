@@ -302,24 +302,36 @@ def pull(
         for warn in snap.warnings:
             console.print(f"[yellow][{name}] {warn}[/yellow]")
 
-    failed_servers = [name for name, snap in manifest.servers.items() if snap.error is not None]
+    failed_servers = [
+        name
+        for name, snap in manifest.servers.items()
+        if snap.error is not None or bool(snap.failed_files)
+    ]
     if failed_servers and (not allow_partial or len(failed_servers) == len(manifest.servers)):
         if allow_partial:
             console.print("[red]Pull failed for all target servers.[/red]")
         else:
             joined = ", ".join(failed_servers)
             console.print(
-                f"[red]Pull failed for server(s): {joined}.[/red] "
-                "Re-run with --allow-partial to keep a partial snapshot."
+                f"[red]Pull incomplete for server(s): {joined}.[/red] "
+                "LATEST was not updated. Re-run with --allow-partial to keep a partial snapshot."
             )
         raise typer.Exit(code=1)
 
     if commit:
         snap_dir = cfg_path.parent / cfg.workspace.snapshots_dir
         try:
-            subprocess.run(["git", "add", str(snap_dir)], cwd=cfg_path.parent, check=True)
+            subprocess.run(["git", "add", "--", str(snap_dir)], cwd=cfg_path.parent, check=True)
             subprocess.run(
-                ["git", "commit", "-m", f"chore(snapshot): pull {manifest.snapshot_id}"],
+                [
+                    "git",
+                    "commit",
+                    "--only",
+                    "-m",
+                    f"chore(snapshot): pull {manifest.snapshot_id}",
+                    "--",
+                    str(snap_dir),
+                ],
                 cwd=cfg_path.parent,
                 check=True,
             )
@@ -1210,7 +1222,13 @@ def deploy(
     ] = False,
     no_freeze: Annotated[
         bool,
-        typer.Option("--no-freeze", help="Skip rndc freeze/thaw around DDNS zones."),
+        typer.Option(
+            "--no-freeze",
+            help=(
+                "DANGEROUS: Skip rndc freeze/thaw around DDNS zones (unflushed .jnl leases "
+                "may be lost and BIND journals can desynchronize)."
+            ),
+        ),
     ] = False,
     force_reload: Annotated[
         bool,
@@ -1248,6 +1266,12 @@ def deploy(
         console.print(f"[red]Unknown server '{server}'.[/red] Configured: {available}")
         raise typer.Exit(code=1)
 
+    if json_output and not dry_run and not yes:
+        console.print(
+            "[red]Error:[/red] --json cannot prompt interactively; pass --yes or --dry-run."
+        )
+        raise typer.Exit(code=1)
+
     gen_dir = (
         generated.resolve()
         if generated is not None
@@ -1255,8 +1279,9 @@ def deploy(
     )
 
     def _confirm(diffs: list[FileDiff]) -> bool:
-        if not json_output:
-            _render_deploy_diffs(diffs)
+        if json_output:
+            return False
+        _render_deploy_diffs(diffs)
         if not any(d.changed for d in diffs):
             return True
         return typer.confirm("Apply these changes to live servers?", default=False)

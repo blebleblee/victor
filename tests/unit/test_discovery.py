@@ -252,3 +252,35 @@ def test_reconcile_does_not_confirm_different_mac_by_ip_alone() -> None:
     nas = next(h for h in inv.hosts if h.hostname == "nas")
     assert nas.status == "offline"
     assert nas.mac == "aa:bb:cc:dd:ee:10"
+
+
+def test_reconcile_allows_dynamic_lease_reuse_without_ip_conflict() -> None:
+    inv = _sample_inventory()
+    inv.hosts.append(
+        HostEntry(
+            hostname="old-phone",
+            zone="main",
+            ip=ipaddress.IPv4Address("192.168.1.120"),
+            mac="aa:bb:cc:dd:ee:77",
+            mode="dynamic",
+            status="active",
+        )
+    )
+    report = reconcile_discovery(
+        inv,
+        [
+            DiscoveredDevice(
+                ip=ipaddress.IPv4Address("192.168.1.120"),
+                mac="aa:bb:cc:dd:ee:88",
+                hostname_hint="new-tablet",
+                sources=["leases:primary"],
+            )
+        ],
+        snapshot_id="20261125T083000Z",
+    )
+    assert report.summary_counts["ip_conflict"] == 0
+    assert report.summary_counts["new_pending"] == 1
+    old_phone = next(h for h in inv.hosts if h.hostname == "old-phone")
+    new_tablet = next(h for h in inv.hosts if h.hostname == "new-tablet")
+    assert old_phone.ip is None
+    assert new_tablet.ip == ipaddress.IPv4Address("192.168.1.120")

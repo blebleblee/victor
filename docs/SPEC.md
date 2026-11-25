@@ -41,7 +41,7 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 
 | Component | Primary Server (SLES 15) | Secondary Server — NUC (SLES 15) |
 | :--- | :--- | :--- |
-| **DNS (`named.service`)** | Master (`/etc/named.conf`, `/etc/named.d/`, `/var/lib/named/`) for main zone, `lab` subzone, reverse `/23` PTR; accepts DHCP DDNS updates; forwards internet queries to local AdGuard container | Slave/secondary via `AXFR`/NOTIFY; forwards internet queries to local AdGuard container |
+| **DNS (`named.service`)** | Master (`/etc/named.conf`, `/etc/named.d/`, `/var/lib/named/`) for main zone, `lab` subzone, `extra_zones`, and `/24` reverse PTR zones; accepts DHCP DDNS updates; forwards internet queries to local AdGuard container | Slave/secondary via `AXFR`/NOTIFY; forwards internet queries to local AdGuard container |
 | **Upstream DNS** | Containerized AdGuard Home (local port) | Containerized AdGuard Home (local port) |
 | **DHCP (`dhcpd.service`)** | Failover primary (`/etc/dhcpd.conf`, `/etc/sysconfig/dhcpd`, `/var/lib/dhcp/db/dhcpd.leases`); `/23` dynamic pool + static host reservations | Failover secondary; `/23` dynamic pool + mirrored static host reservations |
 | **Tracking** | Local Git repo pushed to Gitea | Synchronized via Victor SSH deploy |

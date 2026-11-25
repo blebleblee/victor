@@ -20,4 +20,4 @@ All deployments follow a strict transactional pipeline:
 ## Consequences
 
 - **Positive:** Minimizes network downtime and ensures broken configs never stay active.
-- **Negative:** Requires non-interactive `sudo` (scoped to backup/swap/check/reload commands) or root SSH access on both servers.
+- **Negative:** Requires root SSH access or non-interactive `sudo` (`sh -c *`, `cp *`, `rm -f *`, `base64 *`, which is effectively root-equivalent — lock down the `victor` SSH key per `USER_GUIDE.md`; replacing this with a restricted remote helper script is a future improvement).

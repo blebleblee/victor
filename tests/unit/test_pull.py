@@ -292,12 +292,14 @@ def test_pull_handles_stat_timeout_per_file_and_per_server(tmp_path: Path) -> No
         _sample_config(), base_dir=tmp_path, transport_factory=factory_file_err
     )
     assert manifest_1.servers["primary"].error is None
+    assert manifest_1.servers["primary"].failed_files == ["/etc/dhcpd.conf"]
     assert any(
         "Could not read /etc/dhcpd.conf" in w for w in manifest_1.servers["primary"].warnings
     )
     assert any(f.remote_path == "/etc/named.conf" for f in manifest_1.servers["primary"].files)
     assert len(manifest_1.servers["secondary"].files) == 2
     assert (tmp_path / "snapshots" / manifest_1.snapshot_id / "manifest.json").is_file()
+    assert not (tmp_path / "snapshots" / "LATEST").exists()
 
     # Part 2: Server-level stat/listing failure on primary still pulls secondary cleanly (V1/V3).
     class _ServerListTimeoutTransport(FakeTransport):
@@ -463,3 +465,35 @@ def test_backup_dnssec_keys_off_git_and_workspace_warning(tmp_path: Path) -> Non
         transport_factory=factory,
     )
     assert any("do NOT commit private keys to Git" in w for w in inside_res.warnings)
+
+
+def test_pull_follows_named_conf_includes_outside_named_include_dir(tmp_path: Path) -> None:
+    def factory(_server: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files={
+                "/etc/named.conf": (
+                    b'options { directory "/var/lib/named"; };\n'
+                    b'include "/etc/named.conf.include";\n'
+                    b'include "/etc/ddns.key";\n'
+                ),
+                "/etc/named.conf.include": (
+                    b'zone "extra.arpa" IN {\n'
+                    b"  type master;\n"
+                    b'  file "/var/lib/custom-zones/extra.arpa.zone";\n'
+                    b"};\n"
+                ),
+                "/var/lib/custom-zones/extra.arpa.zone": b"$TTL 1D\n",
+                "/etc/ddns.key": b'secret "TOPSECRET";\n',
+            },
+            dirs={"/etc/named.d": [], "/var/lib/named": []},
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    pulled_paths = {f.remote_path for f in manifest.servers["primary"].files}
+    assert "/etc/named.conf.include" in pulled_paths
+    assert "/var/lib/custom-zones/extra.arpa.zone" in pulled_paths
+    assert "/etc/ddns.key" not in pulled_paths

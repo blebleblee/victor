@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import ipaddress
+import json
 import os
 import posixpath
 import shlex
@@ -80,6 +81,9 @@ class BuildManifest(BaseModel):
 
     built_at: str
     validation_passed: bool = True
+    config_sha256: str | None = None
+    inventory_sha256: str | None = None
+    managed_hostnames: list[str] = Field(default_factory=list)
     snapshot_used: str | None = None
     ddns_zones: list[str] = Field(default_factory=list)
     serials: dict[str, int] = Field(default_factory=dict)
@@ -87,6 +91,16 @@ class BuildManifest(BaseModel):
     files: list[GeneratedFileInfo] = Field(default_factory=list)
     validations: list[ValidationCheckResult] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+def compute_build_input_hashes(config: VictorConfig, inventory: Inventory) -> tuple[str, str]:
+    """Compute deterministic SHA-256 hashes of normalized config and inventory inputs."""
+    cfg_json = json.dumps(config.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    inv_json = json.dumps(inventory.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return (
+        hashlib.sha256(cfg_json.encode("utf-8")).hexdigest(),
+        hashlib.sha256(inv_json.encode("utf-8")).hexdigest(),
+    )
 
 
 @dataclass(frozen=True)
@@ -796,19 +810,28 @@ def build_configs(
     lab_domain = inventory.network.lab_domain.rstrip(".")
     extra_zones = inventory.network.extra_zones or config.network.extra_zones
 
-    rev_specs: list[tuple[str, ipaddress.IPv4Network]] = []
-    seen_rev_origins: set[str] = set()
-    for cidr in [inventory.network.subnet_cidr, *(c for ez in extra_zones for c in ez.subnets)]:
-        for rev_origin, rev_net in reverse_subnets_for_cidr(cidr):
-            if rev_origin not in seen_rev_origins:
-                seen_rev_origins.add(rev_origin)
-                rev_specs.append((rev_origin, rev_net))
-
     main_zone_settings = inventory.network.zones.get("main")
     lab_zone_settings = inventory.network.zones.get("lab")
     ddns_set = {z.strip().rstrip(".") for z in inventory.network.ddns_zones}
     main_ddns = main_domain in ddns_set
     lab_ddns = lab_domain in ddns_set
+
+    rev_specs: list[tuple[str, ipaddress.IPv4Network]] = []
+    rev_ddns_by_origin: dict[str, bool] = {}
+    seen_rev_origins: set[str] = set()
+    cidr_ddns_pairs: list[tuple[str, bool]] = [
+        (inventory.network.subnet_cidr, main_ddns or lab_ddns)
+    ]
+    for ez in extra_zones:
+        ez_is_ddns = ez.ddns_enabled or (ez.domain in ddns_set)
+        for cidr in ez.subnets:
+            cidr_ddns_pairs.append((cidr, ez_is_ddns))
+    for cidr, cidr_ddns in cidr_ddns_pairs:
+        for rev_origin, rev_net in reverse_subnets_for_cidr(cidr):
+            rev_ddns_by_origin[rev_origin] = rev_ddns_by_origin.get(rev_origin, False) or cidr_ddns
+            if rev_origin not in seen_rev_origins:
+                seen_rev_origins.add(rev_origin)
+                rev_specs.append((rev_origin, rev_net))
     if main_zone_settings is not None and main_zone_settings.ddns_enabled != main_ddns:
         warnings.append(
             f"zones.main.ddns_enabled ({main_zone_settings.ddns_enabled}) differs from "
@@ -858,7 +881,7 @@ def build_configs(
             _ZoneDecl(
                 name=rev_origin,
                 filename=f"{rev_origin}.zone",
-                ddns_enabled=bool(ddns_set) or any(ez.ddns_enabled for ez in extra_zones),
+                ddns_enabled=rev_ddns_by_origin.get(rev_origin, False),
                 dnssec_policy=rev_s.dnssec_policy if rev_s else None,
                 key_directory=rev_s.key_directory if rev_s else None,
                 inline_signing=rev_s.inline_signing if rev_s else False,
@@ -889,9 +912,21 @@ def build_configs(
     rev_zone_tpl = env.get_template("reverse_zone_file.j2")
     dhcpd_tpl = env.get_template("dhcpd.conf.j2")
 
+    cfg_hash, inv_hash = compute_build_input_hashes(config, inventory)
+    all_managed_hostnames = sorted(
+        {
+            name.lower()
+            for h in inventory.hosts
+            if h.status != "retired" and h.mode in ("static", "reserved")
+            for name in (h.hostname, *h.aliases)
+        }
+    )
     manifest = BuildManifest(
         built_at=(now or datetime.now(UTC)).replace(microsecond=0).isoformat(),
-        validation_passed=validate,
+        validation_passed=False,
+        config_sha256=cfg_hash,
+        inventory_sha256=inv_hash,
+        managed_hostnames=all_managed_hostnames,
         snapshot_used=resolved_snap_id,
         ddns_zones=[z.name for z in all_zones if z.ddns_enabled],
         warnings=warnings,
@@ -1203,17 +1238,22 @@ def build_configs(
             if failures:
                 summary = "; ".join(f"[{v.server}:{v.name}] {v.detail}" for v in failures)
                 raise BuildError(f"Generated config validation failed: {summary}")
-            if require_validation:
-                native_passes = [
-                    v
-                    for v in manifest.validations
-                    if v.backend in ("local", "docker") and v.status == "pass"
-                ]
-                if not native_passes:
-                    raise BuildError(
-                        "Validation was required (--require-validation), "
-                        "but no local or Docker bind9/dhcpd validators ran."
-                    )
+            native_passes = [
+                v
+                for v in manifest.validations
+                if v.backend in ("local", "docker") and v.status == "pass"
+            ]
+            if require_validation and not native_passes:
+                raise BuildError(
+                    "Validation was required (--require-validation), "
+                    "but no local or Docker bind9/dhcpd validators ran."
+                )
+            manifest.validation_passed = bool(native_passes)
+            if not native_passes:
+                manifest.warnings.append(
+                    "No local or Docker bind9/dhcpd validators ran; build marked unvalidated "
+                    "(deploy requires --allow-unvalidated)."
+                )
 
         (stage_build_dir / "build-manifest.json").write_text(
             manifest.model_dump_json(indent=2) + "\n",

@@ -218,3 +218,14 @@ def test_parse_named_conf_dnssec_policy_and_zone_options() -> None:
     assert z.dnssec_policy == "example-no-rotate"
     assert z.key_directory == "/var/lib/named"
     assert z.inline_signing is True
+
+
+def test_parse_named_conf_records_unmodeled_statements() -> None:
+    conf = """
+    acl "trusted" { 192.168.0.0/23; };
+    logging { channel default_debug { file "data/named.run"; }; };
+    controls { inet 127.0.0.1 allow { localhost; }; };
+    options { directory "/var/lib/named"; };
+    """
+    parsed = parse_named_conf(conf)
+    assert parsed.unmodeled_statements == ["acl", "logging", "controls"]

@@ -16,6 +16,7 @@ import paramiko
 from pydantic import BaseModel, Field
 
 from victor.config import ServerConfig, VictorConfig
+from victor.parsers.bind import parse_named_conf, resolve_bind_zone_path
 from victor.parsers.dhcpd import parse_dhcpd_conf
 from victor.transport import ParamikoTransport, RemoteTransport
 
@@ -57,6 +58,7 @@ class ServerSnapshot(BaseModel):
     role: str
     host: str
     error: str | None = None
+    failed_files: list[str] = Field(default_factory=list)
     frozen_zones: list[str] = Field(default_factory=list)
     files: list[PulledFile] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -218,6 +220,7 @@ def _pull_single_server(
         dhcp_files: set[str] = {server.paths.dhcpd_conf}
         if server.paths.dhcpd_include:
             dhcp_files.add(server.paths.dhcpd_include)
+        bind_conf_files: set[str] = {server.paths.named_conf}
 
         while pending:
             remote_path = pending.popleft()
@@ -227,13 +230,15 @@ def _pull_single_server(
                     continue
                 data = transport.read_bytes(remote_path)
             except (OSError, paramiko.SSHException) as exc:
+                snapshot.failed_files.append(remote_path)
                 snapshot.warnings.append(f"Could not read {remote_path}: {exc}")
                 continue
 
+            decoded_text = data.decode("utf-8", errors="replace")
             is_dhcp = remote_path in dhcp_files
             if is_dhcp:
                 parsed_dhcp = parse_dhcpd_conf(
-                    data.decode("utf-8", errors="replace"),
+                    decoded_text,
                     source_path=remote_path,
                 )
                 for inc_path in parsed_dhcp.missing_includes:
@@ -241,6 +246,21 @@ def _pull_single_server(
                     if inc_path not in seen and not _should_skip_remote_file(inc_path):
                         seen.add(inc_path)
                         pending.append(inc_path)
+            elif remote_path in bind_conf_files or remote_path.startswith(
+                server.paths.named_include_dir.rstrip("/") + "/"
+            ):
+                parsed_named = parse_named_conf(decoded_text, source_path=remote_path)
+                for inc_path in parsed_named.missing_includes:
+                    bind_conf_files.add(inc_path)
+                    if inc_path not in seen and not _should_skip_remote_file(inc_path):
+                        seen.add(inc_path)
+                        pending.append(inc_path)
+                for z in parsed_named.zones.values():
+                    if z.file:
+                        z_path = resolve_bind_zone_path(z.file, parsed_named.directory)
+                        if z_path not in seen and not _should_skip_remote_file(z_path):
+                            seen.add(z_path)
+                            pending.append(z_path)
 
             data, secret_count = _redact_inline_secrets(remote_path, data, force_redact=is_dhcp)
             if secret_count > 0:
@@ -384,8 +404,10 @@ def pull_snapshots(
         manifest.model_dump_json(indent=2) + "\n",
         encoding="utf-8",
     )
-    has_failure = any(snap.error is not None for snap in manifest.servers.values())
-    has_success = any(snap.error is None for snap in manifest.servers.values())
+    has_failure = any(
+        snap.error is not None or bool(snap.failed_files) for snap in manifest.servers.values()
+    )
+    has_success = any(snap.error is None and bool(snap.files) for snap in manifest.servers.values())
     if (not has_failure and manifest.servers) or (allow_partial and has_success):
         (snapshots_base / "LATEST").write_text(f"{timestamp}\n", encoding="utf-8")
     return manifest

@@ -521,3 +521,38 @@ def test_build_dnssec_policy_and_extra_hypervisor_zones(tmp_path: Path) -> None:
         r.owner == "10" and r.rtype == "PTR" and r.rdata == "vm1.vmhost.lab.home.arpa."
         for r in rev_zone.records
     )
+    assert "192.168.0.2" in parsed_named.zones["home.arpa"].allow_update
+    assert "192.168.0.3" in parsed_named.zones["home.arpa"].allow_update
+
+
+def test_build_marks_unvalidated_when_skipped_and_scopes_reverse_ddns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_inventory(tmp_path)
+    monkeypatch.setattr("victor.build.shutil.which", lambda _: None)
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa", "lab.home.arpa"],
+                "extra_zones": [
+                    {
+                        "domain": "vmhost.lab.home.arpa",
+                        "subnets": ["192.168.50.0/24"],
+                        "ddns_enabled": False,
+                    }
+                ],
+            },
+            "servers": {
+                "primary": {"role": "primary", "host": "homelab-primary", "ip": "192.168.0.2"},
+                "secondary": {"role": "secondary", "host": "homelab-nuc", "ip": "192.168.0.3"},
+            },
+        }
+    )
+    manifest = build_configs(cfg, base_dir=tmp_path, validate=True)
+    assert manifest.validation_passed is False
+    assert any("marked unvalidated" in w for w in manifest.warnings)
+    assert "0.168.192.in-addr.arpa" in manifest.ddns_zones
+    assert "50.168.192.in-addr.arpa" not in manifest.ddns_zones

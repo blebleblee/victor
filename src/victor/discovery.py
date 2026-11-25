@@ -413,9 +413,10 @@ def reconcile_discovery(
 
     by_mac: dict[str, HostEntry] = {}
     by_ip: dict[ipaddress.IPv4Address, HostEntry] = {}
+    dynamic_by_ip: dict[ipaddress.IPv4Address, HostEntry] = {}
     retired_by_mac: dict[str, HostEntry] = {}
     existing_names: set[tuple[str, str]] = {(h.hostname, h.zone) for h in inventory.hosts}
-    active_ips: set[ipaddress.IPv4Address] = set()
+    fixed_ips: set[ipaddress.IPv4Address] = set()
 
     for host in inventory.hosts:
         if host.status == "retired":
@@ -426,7 +427,10 @@ def reconcile_discovery(
             by_mac[host.mac] = host
         if host.ip is not None:
             by_ip[host.ip] = host
-            active_ips.add(host.ip)
+            if host.mode in ("static", "reserved"):
+                fixed_ips.add(host.ip)
+            else:
+                dynamic_by_ip[host.ip] = host
 
     seen_hosts: set[int] = set()
 
@@ -457,7 +461,7 @@ def reconcile_discovery(
                 )
                 continue
 
-            if obs.ip in active_ips:
+            if obs.ip in fixed_ips:
                 owner = by_ip[obs.ip]
                 report.changes.append(
                     DiscoveryChange(
@@ -472,6 +476,11 @@ def reconcile_discovery(
                     )
                 )
                 continue
+
+            if obs.ip in dynamic_by_ip:
+                old_dyn = dynamic_by_ip.pop(obs.ip)
+                old_dyn.ip = None
+                by_ip.pop(obs.ip, None)
 
             new_name = _make_unique_hostname(
                 hint=obs.hostname_hint,
@@ -493,7 +502,7 @@ def reconcile_discovery(
             )
             inventory.hosts.append(entry)
             seen_hosts.add(id(entry))
-            active_ips.add(obs.ip)
+            dynamic_by_ip[obs.ip] = entry
             if obs.mac:
                 by_mac[obs.mac] = entry
             by_ip[obs.ip] = entry
@@ -548,12 +557,15 @@ def reconcile_discovery(
 
         if matched.ip != obs.ip:
             if matched.mode == "dynamic":
-                if obs.ip not in active_ips:
+                if obs.ip not in fixed_ips:
+                    if obs.ip in dynamic_by_ip:
+                        prev_dyn = dynamic_by_ip.pop(obs.ip)
+                        prev_dyn.ip = None
                     if matched.ip is not None:
-                        active_ips.discard(matched.ip)
+                        dynamic_by_ip.pop(matched.ip, None)
                         by_ip.pop(matched.ip, None)
                     matched.ip = obs.ip
-                    active_ips.add(obs.ip)
+                    dynamic_by_ip[obs.ip] = matched
                     by_ip[obs.ip] = matched
             else:
                 report.changes.append(

@@ -215,3 +215,45 @@ def test_host_promote_assign_and_retire_lifecycle() -> None:
             hostname="workstation",
             ip=ipaddress.IPv4Address("192.168.1.150"),
         )
+
+
+def test_zone_validation_network_bounds_and_dynamic_ip_reclaim() -> None:
+    inv = _sample_inventory()
+    with pytest.raises(ValueError, match="unknown zone 'typo'"):
+        Inventory(
+            network=inv.network,
+            rooms=inv.rooms,
+            hosts=[
+                HostEntry(hostname="badzone", zone="typo", ip=ipaddress.IPv4Address("192.168.0.30"))
+            ],
+        )
+
+    with pytest.raises(HostOperationError, match="Unknown zone 'typo'"):
+        add_host(inv, hostname="badhost", zone="typo", ip=ipaddress.IPv4Address("192.168.0.30"))
+
+    with pytest.raises(ValueError, match="network or broadcast"):
+        Inventory(
+            network=inv.network,
+            rooms=inv.rooms,
+            hosts=[HostEntry(hostname="netip", ip=ipaddress.IPv4Address("192.168.0.0"))],
+        )
+
+    # Adding a reserved host onto an IP held by a dynamic host reclaims the IP cleanly.
+    add_host(
+        inv,
+        hostname="ephemeral",
+        ip=ipaddress.IPv4Address("192.168.0.60"),
+        mac="aa:bb:cc:dd:ee:60",
+        mode="dynamic",
+        status="active",
+    )
+    res = add_host(
+        inv,
+        hostname="fixed-srv",
+        ip=ipaddress.IPv4Address("192.168.0.60"),
+        mac="aa:bb:cc:dd:ee:61",
+        mode="reserved",
+    )
+    assert any("Reassigned IP 192.168.0.60" in w for w in res.warnings)
+    dyn = next(h for h in inv.hosts if h.hostname == "ephemeral")
+    assert dyn.ip is None

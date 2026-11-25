@@ -371,3 +371,27 @@ vm1 IN A 192.168.50.10
     by_name = {(h.hostname, h.zone): h for h in inv.hosts}
     assert ("vm1", "vmhost.lab.example.home") in by_name
     assert by_name[("vm1", "vmhost.lab.example.home")].ip == ipaddress.IPv4Address("192.168.50.10")
+
+
+def test_import_warns_about_unmodeled_named_conf_statements(tmp_path: Path) -> None:
+    snap_id = "20261125T071000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "etc" / "named.conf").write_text(
+        'acl "trusted" { 192.168.0.0/23; };\noptions { directory "/var/lib/named"; };\n',
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.conf").write_text(
+        "subnet 192.168.0.0 netmask 255.255.254.0 {}\n", encoding="utf-8"
+    )
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    res = import_snapshot_to_inventory(cfg, base_dir=tmp_path)
+    assert any(
+        "Unmodeled named.conf statement(s) (acl)" in w and "/etc/named.conf" in w
+        for w in res.warnings
+    )

@@ -5,9 +5,11 @@ from __future__ import annotations
 import ipaddress
 import posixpath
 import shlex
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -20,6 +22,7 @@ from victor.inventory import (
     HostEntry,
     Inventory,
     NetworkInventory,
+    load_inventory,
     save_inventory,
 )
 from victor.parsers.bind import parse_zone_file
@@ -168,11 +171,18 @@ def _build_sample(tmp_path: Path) -> None:
         ],
     )
     save_inventory(inv, tmp_path / "inventory")
-    build_configs(
-        _config(),
-        base_dir=tmp_path,
-        now=datetime(2026, 11, 24, 19, 0, 0, tzinfo=UTC),
-    )
+    with patch(
+        "victor.build.shutil.which",
+        side_effect=lambda name: (
+            f"/usr/sbin/{name}" if name in ("named-checkconf", "dhcpd") else None
+        ),
+    ):
+        build_configs(
+            _config(),
+            base_dir=tmp_path,
+            runner=lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, "OK\n", ""),
+            now=datetime(2026, 11, 24, 19, 0, 0, tzinfo=UTC),
+        )
 
 
 def test_deploy_dry_run_never_freezes_or_modifies_servers(tmp_path: Path) -> None:
@@ -739,10 +749,261 @@ def test_deploy_backs_up_primary_keys_and_smokes_extra_zones(tmp_path: Path) -> 
         transport_factory=factory,
     )
     assert report.succeeded is True
-    assert any(
-        "/keys/" in c and "K*.private" in c and "chmod 700" in c
-        for c in transports["primary"].commands
-    )
+    assert any("/keys" in c and "chmod 700" in c for c in transports["primary"].commands)
+    assert any("/keys/" in c and "K*.private" in c for c in transports["primary"].commands)
     assert any(
         "dig @127.0.0.1 vmhost.lab.home.arpa SOA" in c for c in transports["primary"].commands
     )
+
+
+def test_deploy_bumps_non_ddns_zone_serial_above_live(tmp_path: Path) -> None:
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {
+                "subnet_cidr": "192.168.0.0/23",
+                "main_domain": "home.arpa",
+                "lab_domain": "lab.home.arpa",
+                "ddns_zones": ["home.arpa"],
+            },
+            "servers": {
+                "primary": {"role": "primary", "host": "192.168.0.2", "use_sudo": True},
+                "secondary": {"role": "secondary", "host": "192.168.0.3", "use_sudo": True},
+            },
+        }
+    )
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            main_domain="home.arpa",
+            lab_domain="lab.home.arpa",
+            ddns_zones=["home.arpa"],
+        ),
+        hosts=[
+            HostEntry(
+                hostname="k3s-1",
+                zone="lab",
+                ip=ipaddress.IPv4Address("192.168.1.50"),
+                mode="static",
+                status="active",
+            )
+        ],
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    build_configs(cfg, base_dir=tmp_path, validate=False, explicit_serial=2026112405)
+
+    # Live lab.home.arpa (non-DDNS) already has serial 2026112405 without k3s-1.
+    live_lab = (
+        b"; live\n$ORIGIN lab.home.arpa.\n$TTL 1D\n"
+        b"@ IN SOA ns1.home.arpa. hostmaster.home.arpa. ( 2026112405 3H 15M 1W 1D )\n"
+        b"  IN NS ns1.home.arpa.\n"
+    )
+    transports: dict[str, FakeDeployTransport] = {}
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        files: dict[str, bytes] = {}
+        if srv.role == "primary":
+            files["/var/lib/named/master/lab.home.arpa.zone"] = live_lab
+        tr = FakeDeployTransport(srv, files=files)
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        cfg,
+        base_dir=tmp_path,
+        auto_approve=True,
+        allow_unvalidated=True,
+        transport_factory=factory,
+    )
+    assert report.succeeded is True
+    deployed_lab = parse_zone_file(
+        transports["primary"].files["/var/lib/named/master/lab.home.arpa.zone"].decode("utf-8"),
+        origin="lab.home.arpa",
+    )
+    assert deployed_lab.soa is not None
+    assert deployed_lab.soa.serial == 2026112406
+
+
+def test_deploy_no_freeze_still_splices_preserves_serial_and_warns(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+    live_zone = (
+        b"$ORIGIN home.arpa.\n$TTL 1D\n"
+        b"@ IN SOA ns1.home.arpa. hostmaster.home.arpa. ( 2026112490 3H 15M 1W 1D )\n"
+        b"  IN NS ns1.home.arpa.\n"
+        b"laptop IN A 192.168.1.140\n"
+        b"       IN DHCID ( AABBCC )\n"
+    )
+    transports: dict[str, FakeDeployTransport] = {}
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        files: dict[str, bytes] = {}
+        if srv.role == "primary":
+            files["/var/lib/named/master/home.arpa.zone"] = live_zone
+        tr = FakeDeployTransport(srv, files=files)
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        auto_approve=True,
+        freeze_ddns=False,
+        allow_unvalidated=True,
+        transport_factory=factory,
+    )
+    assert report.succeeded is True
+    assert not any("rndc freeze" in c for c in transports["primary"].commands)
+    assert any("DANGER (--no-freeze)" in w for w in report.servers["primary"].warnings)
+    deployed = transports["primary"].files["/var/lib/named/master/home.arpa.zone"].decode("utf-8")
+    assert "laptop" in deployed
+    parsed = parse_zone_file(deployed, origin="home.arpa")
+    assert parsed.soa is not None and parsed.soa.serial == 2026112491
+
+
+def test_deploy_keyboard_interrupt_during_swap_rolls_back(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+    transports: dict[str, FakeDeployTransport] = {}
+
+    class _CtrlCTransport(FakeDeployTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            if (
+                self.server.role == "primary"
+                and command.startswith("systemctl reload-or-restart")
+                and not self.rolled_back_once
+            ):
+                self.rolled_back_once = True
+                raise KeyboardInterrupt()
+            return super().run(command, sudo=sudo)
+
+        rolled_back_once = False
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        tr = _CtrlCTransport(
+            srv,
+            files={
+                "/etc/named.conf": f"// orig {srv.role}\n".encode(),
+                "/etc/dhcpd.conf": f"# orig {srv.role}\n".encode(),
+            },
+        )
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        auto_approve=True,
+        allow_unvalidated=True,
+        transport_factory=factory,
+    )
+    assert report.succeeded is False
+    assert report.rolled_back is True
+    assert report.error is not None and "KeyboardInterrupt" in report.error
+    assert transports["primary"].files["/etc/named.conf"] == b"// orig primary\n"
+    assert transports["secondary"].files["/etc/named.conf"] == b"// orig secondary\n"
+
+
+def test_deploy_retries_secondary_smoke_and_stages_external_key_includes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("victor.deploy.time.sleep", lambda _secs: None)
+
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            dhcp=DhcpServiceSettings(
+                ddns_key_name="dhcp-key",
+                ddns_key_include="/etc/ddns.key",
+            ),
+        ),
+        hosts=[
+            HostEntry(
+                hostname="nas",
+                zone="main",
+                ip=ipaddress.IPv4Address("192.168.0.10"),
+                mac="aa:bb:cc:dd:ee:10",
+                mode="reserved",
+                status="active",
+            )
+        ],
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    build_configs(_config(), base_dir=tmp_path, validate=False)
+
+    sec_soa_calls = 0
+    transports: dict[str, FakeDeployTransport] = {}
+
+    class _RetryingSecondaryTransport(FakeDeployTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            nonlocal sec_soa_calls
+            if (
+                self.server.role == "secondary"
+                and command.startswith("dig @127.0.0.1 ")
+                and " SOA " in command
+            ):
+                sec_soa_calls += 1
+                if sec_soa_calls <= 2:
+                    return CommandResult(command, 9, "", "timed out waiting for AXFR")
+            return super().run(command, sudo=sudo)
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        tr = _RetryingSecondaryTransport(
+            srv,
+            files={"/etc/named.conf": b"// old\n", "/etc/dhcpd.conf": b"# old\n"},
+        )
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        auto_approve=True,
+        allow_unvalidated=True,
+        transport_factory=factory,
+    )
+    assert report.succeeded is True
+    assert sec_soa_calls >= 3
+    assert any("/etc/ddns.key" in cmd for cmd in transports["primary"].commands)
+
+
+def test_deploy_rejects_stale_manifest_and_mktemp_failure(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+
+    # Modify config after build -> stale config hash detected.
+    mutated_cfg = _config()
+    mutated_cfg.network.main_domain = "changed.arpa"
+    with pytest.raises(DeployError, match=r"Build manifest is stale: victor\.yaml changed"):
+        deploy_workspace(mutated_cfg, base_dir=tmp_path, dry_run=True)
+
+    # Modify inventory after build -> stale inventory hash detected.
+    inv = load_inventory(tmp_path / "inventory")
+    inv.hosts.append(
+        HostEntry(
+            hostname="added-later",
+            zone="main",
+            ip=ipaddress.IPv4Address("192.168.0.25"),
+            mac="aa:bb:cc:dd:ee:25",
+            mode="reserved",
+            status="active",
+        )
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    with pytest.raises(DeployError, match=r"Build manifest is stale: inventory/\*\.yaml changed"):
+        deploy_workspace(_config(), base_dir=tmp_path, dry_run=True)
+
+    # Restore clean build and verify mktemp failure raises DeployError (no predictable fallback).
+    _build_sample(tmp_path)
+
+    class _FailMktempTransport(FakeDeployTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            if command.startswith("mktemp -d "):
+                return CommandResult(command, 1, "", "mktemp failed")
+            return super().run(command, sudo=sudo)
+
+    with pytest.raises(DeployError, match="Failed to create remote staging directory"):
+        deploy_workspace(
+            _config(),
+            base_dir=tmp_path,
+            auto_approve=True,
+            transport_factory=lambda s: _FailMktempTransport(
+                s, files={"/etc/named.conf": b"// old\n"}
+            ),
+        )

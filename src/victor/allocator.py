@@ -74,7 +74,7 @@ def occupied_ips(inventory: Inventory) -> set[ipaddress.IPv4Address]:
             taken.add(ipaddress.IPv4Address(ip_int))
 
     for host in inventory.hosts:
-        if host.status != "retired" and host.ip is not None:
+        if host.status != "retired" and host.mode in ("static", "reserved") and host.ip is not None:
             taken.add(host.ip)
 
     return taken

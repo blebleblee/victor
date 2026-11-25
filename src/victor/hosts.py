@@ -57,6 +57,9 @@ def _validate_candidate_ip(
         allowed_str = ", ".join(str(n) for n in allowed_nets)
         raise HostOperationError(f"IP {ip} lies outside subnet(s) {allowed_str}.")
 
+    if ip == matched_net.network_address or ip == matched_net.broadcast_address:
+        raise HostOperationError(f"IP {ip} is a network/broadcast address.")
+
     warnings: list[str] = []
     if mode in ("static", "reserved"):
         for pool in inventory.network.dhcp.dynamic_pools:
@@ -69,16 +72,43 @@ def _validate_candidate_ip(
         if other is exclude_host or other.status == "retired":
             continue
         if other.ip == ip:
+            if other.mode == "dynamic" and mode in ("static", "reserved"):
+                warnings.append(f"Reassigned IP {ip} from dynamic host '{other.hostname}'.")
+                continue
             raise HostOperationError(
                 f"IP {ip} is already assigned to '{other.hostname}' ({other.zone})."
             )
 
-    if ip == matched_net.network_address or ip == matched_net.broadcast_address:
-        raise HostOperationError(f"IP {ip} is a network/broadcast address.")
     if inventory.network.gateway == ip or ip in inventory.network.dns_servers:
         warnings.append(f"IP {ip} matches configured gateway/DNS server address.")
 
     return warnings
+
+
+def _release_dynamic_ip_holders(
+    inventory: Inventory,
+    ip: ipaddress.IPv4Address,
+    *,
+    mode: HostMode,
+    exclude_host: HostEntry | None = None,
+) -> None:
+    if mode not in ("static", "reserved"):
+        return
+    for other in inventory.hosts:
+        if other is exclude_host or other.status == "retired":
+            continue
+        if other.mode == "dynamic" and other.ip == ip:
+            other.ip = None
+
+
+def _validate_host_zone(inventory: Inventory, zone: str) -> str:
+    clean = zone.strip().lower().rstrip(".")
+    valid = inventory.network.known_zone_keys()
+    if clean not in valid:
+        raise HostOperationError(
+            f"Unknown zone '{zone}'. Configured zones: {', '.join(sorted(valid))}."
+        )
+    return clean
 
 
 def add_host(
@@ -99,8 +129,9 @@ def add_host(
     if clean_room is not None and clean_room not in inventory.rooms:
         raise HostOperationError(f"Unknown room '{clean_room}'.")
 
-    effective_zone: ZoneKind = zone or (
-        inventory.rooms[clean_room].default_zone if clean_room is not None else "main"
+    effective_zone: ZoneKind = _validate_host_zone(
+        inventory,
+        zone or (inventory.rooms[clean_room].default_zone if clean_room is not None else "main"),
     )
     warnings: list[str] = []
     overflow = False
@@ -146,6 +177,8 @@ def add_host(
             raise HostOperationError(f"MAC {entry.mac} is already assigned to '{other.hostname}'.")
 
     inventory.hosts.append(entry)
+    if assigned_ip is not None:
+        _release_dynamic_ip_holders(inventory, assigned_ip, mode=mode, exclude_host=entry)
     return HostMutationResult(host=entry, overflow=overflow, warnings=tuple(warnings))
 
 
@@ -194,6 +227,7 @@ def assign_host(
 
     if ip is not None:
         warnings.extend(_validate_candidate_ip(inventory, ip, mode=host.mode, exclude_host=host))
+        _release_dynamic_ip_holders(inventory, ip, mode=host.mode, exclude_host=host)
         host.ip = ip
     elif auto_ip:
         alloc = suggest_next_ip(inventory, room_id=host.room)

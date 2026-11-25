@@ -117,6 +117,17 @@ class NetworkInventory(BaseModel):
                     nets.append(net)
         return nets
 
+    def known_zone_keys(self) -> set[str]:
+        """Return valid host `zone` identifiers for this inventory."""
+        keys: set[str] = {"main", "lab"}
+        for ez in self.extra_zones:
+            keys.add(ez.domain.lower())
+        for z_key in self.zones:
+            clean = z_key.strip().lower().rstrip(".")
+            if clean and not clean.endswith(".in-addr.arpa"):
+                keys.add(clean)
+        return keys
+
     def domain_for_zone(self, zone: str) -> str:
         """Resolve a host's zone identifier (`main`, `lab`, or extra zone domain) to its FQDN."""
         clean = zone.strip().lower().rstrip(".")
@@ -275,6 +286,7 @@ class Inventory(BaseModel):
         """Enforce unique hostnames per zone, unique active IPs/MACs, and subnet bounds."""
         subnet = ipaddress.IPv4Network(self.network.subnet_cidr, strict=False)
         allowed_nets = self.network.allowed_host_networks()
+        valid_zones = self.network.known_zone_keys()
 
         for room_id, room in self.rooms.items():
             if room.start_ip not in subnet or room.end_ip not in subnet:
@@ -288,6 +300,12 @@ class Inventory(BaseModel):
         seen_macs: dict[str, str] = {}
 
         for host in self.hosts:
+            if host.zone not in valid_zones:
+                raise ValueError(
+                    f"Host '{host.hostname}' references unknown zone '{host.zone}'. "
+                    f"Known zones: {', '.join(sorted(valid_zones))}."
+                )
+
             name_key = (host.hostname, host.zone)
             if name_key in seen_names:
                 raise ValueError(f"Duplicate host '{host.hostname}' in zone '{host.zone}'.")
@@ -297,17 +315,24 @@ class Inventory(BaseModel):
                 continue
 
             if host.ip is not None:
-                if not any(host.ip in net for net in allowed_nets):
+                matched_net = next((net for net in allowed_nets if host.ip in net), None)
+                if matched_net is None:
                     allowed_str = ", ".join(str(n) for n in allowed_nets)
                     raise ValueError(
                         f"Host '{host.hostname}' IP {host.ip} is outside {allowed_str}."
                     )
-                if host.ip in seen_ips:
+                if host.ip in (matched_net.network_address, matched_net.broadcast_address):
                     raise ValueError(
-                        f"Duplicate IP {host.ip} assigned to both "
-                        f"'{seen_ips[host.ip]}' and '{host.hostname}'."
+                        f"Host '{host.hostname}' IP {host.ip} cannot be network or broadcast "
+                        f"address of {matched_net}."
                     )
-                seen_ips[host.ip] = host.hostname
+                if host.mode in ("static", "reserved"):
+                    if host.ip in seen_ips:
+                        raise ValueError(
+                            f"Duplicate IP {host.ip} assigned to both "
+                            f"'{seen_ips[host.ip]}' and '{host.hostname}'."
+                        )
+                    seen_ips[host.ip] = host.hostname
 
             if host.mac is not None:
                 if host.mac in seen_macs:

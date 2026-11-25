@@ -14,7 +14,7 @@ zone "{{ zone.name }}" IN {
 {% if ddns_key_name %}
     allow-update { key "{{ ddns_key_name }}"; };
 {% else %}
-    allow-update { 127.0.0.1; {{ primary_ip }}; };
+    allow-update { 127.0.0.1; {{ primary_ip }};{% for ip in secondary_ips %} {{ ip }};{% endfor %} };
 {% endif %}
 {% endif %}
 {% if zone.key_directory %}

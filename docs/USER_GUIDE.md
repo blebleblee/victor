@@ -42,7 +42,7 @@ victor ALL=(root) NOPASSWD: \
   /usr/bin/sh -c *
 ```
 
-> **Security Note:** Granting `sh -c *`, `cp *`, `rm -f *`, or `base64 *` is effectively root-equivalent (`base64` can read private keys, `rm` can delete system files), so restrict the `victor` SSH account to a dedicated key (`from="..."`, `no-port-forwarding`, `no-X11-forwarding`) or run Victor over root SSH from a trusted management host. Also update the `find /etc/named.d *` and `find /var/lib/named *` sudoers paths if you customize `named_include_dir` or `named_data_dir` in `victor.yaml`.
+> **Security Note:** Granting `sh -c *`, `cp *`, `rm -f *`, or `base64 *` is effectively root-equivalent (`base64` can read private keys, `rm` can delete system files), so restrict the `victor` SSH account to a dedicated key (`from="..."`, `no-port-forwarding`, `no-X11-forwarding`) or run Victor over root SSH from a trusted management host. Also update the `find /etc/named.d *`, `find /var/lib/named *`, and `systemctl reload-or-restart`/`restart` service names in sudoers if you customize `named_include_dir`, `named_data_dir`, `named_service`, or `dhcpd_service` in `victor.yaml`.
 > **SLES 15 Note:** SLES 15 often runs `dhcpd` chrooted under `/var/lib/dhcp/` and requires `DHCPD_INTERFACE` in `/etc/sysconfig/dhcpd`. Victor checks both standard and chrooted lease paths automatically.
 
 ---
@@ -68,7 +68,7 @@ zypper install victor
 
 (`victor init` creates `.gitignore`, `victor.example.yaml`, `victor.yaml`, `snapshots/`, `inventory/`, and `generated/`.)
 
-Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, optional `extra_zones` (separate zones for hypervisors/labs such as `vmhost.lab.example.home` with routed VM `subnets` that Victor uses for host validation, BIND ACLs, auto-generated parent `NS` delegations, and `/24` reverse PTR zones), and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP. To accept an unknown host key on first connect (not recommended for production), set `strict_host_key_checking: false` under the server entry; otherwise populate `~/.ssh/known_hosts` with `ssh-keyscan` first. Each server also supports `command_timeout` (default `60` seconds), an inactivity (quiet-time) limit applied to SSH command and SFTP channel reads.
+Edit `victor.yaml` with your subnet, domains (`main_domain`, `lab_domain`), `ddns_zones`, optional `extra_zones` (separate zones for hypervisors/labs such as `vmhost.lab.example.home` with routed VM `subnets` that Victor uses for host validation, BIND ACLs, auto-generated parent `NS` delegations, and `/24` reverse PTR zones), and `servers` (`primary` and `secondary`). If `host` is an SSH alias (e.g., `homelab-primary`), also set `ip: 192.168.0.2` so template generators know each server's LAN IP. To accept an unknown host key on first connect (not recommended for production), set `strict_host_key_checking: false` under the server entry; otherwise populate `~/.ssh/known_hosts` with `ssh-keyscan` first. Each server also supports `command_timeout` (default `60` seconds), applied as an inactivity timeout on SSH/SFTP reads and as a bounded deadline when waiting for remote command exit status.
 
 Verify dependencies and SSH connectivity:
 
@@ -159,11 +159,14 @@ Commit `inventory/*.yaml` changes to Git and push to your Gitea remote.
 
 ## 6. Build, Validate & Deploy Safely
 
-Generate deterministic primary and secondary configs (`named.conf` including any `dnssec-policy` blocks, `/etc/named.d/victor-zones.conf` with per-zone `dnssec-policy`/`key-directory`/`inline-signing`, `main`, `lab`, `extra_zones`, and `/24` reverse PTR zones, and `dhcpd.conf`):
+Always run `victor pull` before rebuilding so `victor build` computes monotonic SOA serials and preserves recent live DDNS records cleanly. Generate deterministic primary and secondary configs (`named.conf` including any `dnssec-policy` blocks, `/etc/named.d/victor-zones.conf` with per-zone `dnssec-policy`/`key-directory`/`inline-signing`, `main`, `lab`, `extra_zones`, and `/24` reverse PTR zones, and `dhcpd.conf`):
 
 ```bash
+victor pull
 victor build
 ```
+
+> **Important (`named.conf` replacement):** `victor build` renders `/etc/named.conf` wholesale from Victor's modeled options, `dnssec-policy` blocks, DDNS keys, and `victor-zones.conf` include. Unmodeled statements from hand-edited configs (such as custom `acl`, `logging`, `controls`, `managed-keys`, or SLES `/etc/named.conf.include`) are not preserved — always inspect the `victor deploy --dry-run` diff carefully before applying.
 
 Preview diffs against the live servers, then deploy with automatic backup (including on-host primary key backups to `<backup_dir>/keys/`), pre-flight validation, `rndc freeze/thaw` (BIND9 re-signs `inline-signing` zones automatically on thaw/reload), smoke tests, and auto-rollback:
 
@@ -176,3 +179,4 @@ Useful deploy flags:
 - `--force-reload`: back up, reload `named.service`, and restart `dhcpd.service` even if no files changed.
 - `--allow-unvalidated`: deploy a build generated with `victor build --no-validate` (blocked by default).
 - `--smoke-domain <domain>`: override the domain queried via `dig` for the AdGuard upstream smoke test (default `.`).
+- `--no-freeze` **(DANGEROUS)**: skips `rndc freeze`/`thaw` around DDNS zones. Unflushed `.jnl` leases can be lost and overwriting an active journal file can desynchronize BIND9. Use only when DDNS is not actively writing.

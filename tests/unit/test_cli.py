@@ -640,3 +640,14 @@ def test_backup_keys_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert res.exit_code == 0
     assert "Backed up 4 key/secret file(s)" in res.stdout
     assert captured["output_dir"] == out_dir
+
+
+def test_deploy_json_requires_yes_or_dry_run(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "victor.yaml"
+    cfg_path.write_text(
+        "servers:\n  primary:\n    role: primary\n    host: 192.168.0.2\n",
+        encoding="utf-8",
+    )
+    res = runner.invoke(app, ["deploy", "--config", str(cfg_path), "--json"])
+    assert res.exit_code == 1
+    assert "--json cannot prompt interactively" in res.stdout

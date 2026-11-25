@@ -165,6 +165,12 @@ def import_snapshot_to_inventory(
     )
     if named_cfg is None:
         result.warnings.append(f"Missing {server_cfg.paths.named_conf} in snapshot.")
+    elif named_cfg.unmodeled_statements:
+        joined = ", ".join(named_cfg.unmodeled_statements)
+        result.warnings.append(
+            f"Unmodeled named.conf statement(s) ({joined}) are not preserved by `victor build` "
+            "(which replaces /etc/named.conf wholesale)."
+        )
 
     dhcp_text = loader(server_cfg.paths.dhcpd_conf)
     dhcp_cfg: DhcpConfig = (

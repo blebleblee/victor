@@ -7,6 +7,7 @@ import difflib
 import hashlib
 import posixpath
 import shlex
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,10 +15,15 @@ from pathlib import Path
 import paramiko
 from pydantic import BaseModel, Field
 
-from victor.build import BuildManifest, extract_preserved_ddns_records, reverse_subnets_for_cidr
+from victor.build import (
+    BuildManifest,
+    compute_build_input_hashes,
+    extract_preserved_ddns_records,
+    reverse_subnets_for_cidr,
+)
 from victor.config import ServerConfig, VictorConfig
-from victor.inventory import inventory_dir_path, inventory_exists, load_inventory
-from victor.parsers.bind import parse_zone_file
+from victor.inventory import Inventory, inventory_dir_path, inventory_exists, load_inventory
+from victor.parsers.bind import parse_named_conf, parse_zone_file
 from victor.transport import CommandResult, ParamikoTransport, RemoteTransport
 
 TransportFactory = Callable[[ServerConfig], RemoteTransport]
@@ -84,7 +90,8 @@ def _load_verified_manifest_targets(
     generated_dir: Path,
     server_filter: str | None,
     allow_unvalidated: bool = False,
-) -> tuple[dict[str, list[tuple[str, bytes]]], list[str], dict[str, int]]:
+    inventory: Inventory | None = None,
+) -> tuple[dict[str, list[tuple[str, bytes]]], list[str], dict[str, int], set[str] | None]:
     """Load and SHA-256 verify generated files against `build-manifest.json`."""
     if not generated_dir.is_dir():
         raise DeployError(
@@ -106,6 +113,18 @@ def _load_verified_manifest_targets(
         )
     if any(v.status == "fail" for v in manifest.validations):
         raise DeployError("Build manifest contains failed validations; refusing to deploy.")
+
+    if inventory is not None and (manifest.config_sha256 or manifest.inventory_sha256):
+        cfg_hash, inv_hash = compute_build_input_hashes(config, inventory)
+        if manifest.config_sha256 and cfg_hash != manifest.config_sha256:
+            raise DeployError(
+                "Build manifest is stale: victor.yaml changed since build. Re-run 'victor build'."
+            )
+        if manifest.inventory_sha256 and inv_hash != manifest.inventory_sha256:
+            raise DeployError(
+                "Build manifest is stale: inventory/*.yaml changed since build. "
+                "Re-run 'victor build'."
+            )
 
     targets: dict[str, list[tuple[str, bytes]]] = {}
     for entry in manifest.files:
@@ -135,7 +154,10 @@ def _load_verified_manifest_targets(
         ddns_zones = [z.rstrip(".") for z in config.network.ddns_zones]
         ddns_zones.extend(rev for rev, _ in reverse_subnets_for_cidr(config.network.subnet_cidr))
 
-    return targets, ddns_zones, dict(manifest.serials)
+    managed = (
+        {n.lower() for n in manifest.managed_hostnames} if manifest.managed_hostnames else None
+    )
+    return targets, ddns_zones, dict(manifest.serials), managed
 
 
 def _ordered_server_names(config: VictorConfig, selected: set[str]) -> list[str]:
@@ -199,6 +221,65 @@ def _bump_zone_soa_serial(zone_text: str, *, origin: str, min_serial: int) -> st
         return zone_text
     start, end = span
     return f"{zone_text[:start]}{min_serial}{zone_text[end:]}"
+
+
+def _zone_content_differs_from_live(
+    generated_text: str,
+    live_text: str,
+    *,
+    zone_name: str,
+) -> bool:
+    """Return True if zone SOA fields (excluding serial) or resource records differ."""
+    gen_parsed = parse_zone_file(generated_text, origin=zone_name)
+    live_parsed = parse_zone_file(live_text, origin=zone_name)
+    if gen_parsed.soa is None or live_parsed.soa is None:
+        return generated_text != live_text
+    gen_soa = (
+        gen_parsed.soa.mname.lower(),
+        gen_parsed.soa.rname.lower(),
+        gen_parsed.soa.refresh,
+        gen_parsed.soa.retry,
+        gen_parsed.soa.expire,
+        gen_parsed.soa.minimum,
+    )
+    live_soa = (
+        live_parsed.soa.mname.lower(),
+        live_parsed.soa.rname.lower(),
+        live_parsed.soa.refresh,
+        live_parsed.soa.retry,
+        live_parsed.soa.expire,
+        live_parsed.soa.minimum,
+    )
+    if gen_soa != live_soa:
+        return True
+    gen_recs = sorted((r.fqdn.lower(), r.ttl, r.rtype.upper(), r.rdata) for r in gen_parsed.records)
+    live_recs = sorted(
+        (r.fqdn.lower(), r.ttl, r.rtype.upper(), r.rdata) for r in live_parsed.records
+    )
+    return gen_recs != live_recs
+
+
+def _ensure_live_zone_serial(
+    *,
+    generated_text: str,
+    live_text: str,
+    zone_name: str,
+) -> tuple[str, int, bool]:
+    """Ensure a modified non-DDNS primary zone's serial exceeds the live serial."""
+    gen_parsed = parse_zone_file(generated_text, origin=zone_name)
+    live_parsed = parse_zone_file(live_text, origin=zone_name)
+    gen_serial = gen_parsed.soa.serial if gen_parsed.soa else 1
+    live_serial = live_parsed.soa.serial if live_parsed.soa else 0
+
+    if not _zone_content_differs_from_live(generated_text, live_text, zone_name=zone_name):
+        # Preserve live serial & avoid spurious reloads if only comment/serial differs.
+        if live_serial >= gen_serial:
+            return live_text, live_serial, False
+        return generated_text, gen_serial, True
+
+    new_serial = max(gen_serial, live_serial + 1) if live_serial >= gen_serial else gen_serial
+    updated = _bump_zone_soa_serial(generated_text, origin=zone_name, min_serial=new_serial)
+    return updated, new_serial, True
 
 
 def _splice_live_ddns_and_serial(
@@ -274,9 +355,27 @@ def _create_remote_stage_dir(transport: RemoteTransport, deploy_id: str) -> str:
     res = transport.run("mktemp -d /tmp/victor-stage.XXXXXX")
     if res.returncode == 0 and res.stdout.strip():
         return res.stdout.strip().splitlines()[-1]
-    fallback = f"/tmp/victor-stage-{deploy_id}"
-    transport.run(f"mkdir -p {shlex.quote(fallback)}")
-    return fallback
+    detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+    raise DeployError(f"Failed to create remote staging directory with mktemp: {detail}")
+
+
+def _collect_staged_key_includes(
+    payloads: list[tuple[str, bytes]], named_conf_path: str
+) -> list[str]:
+    """Extract all `include` key paths referenced by staged BIND9 config files."""
+    by_path: dict[str, str] = {}
+    for remote_path, content_bytes in payloads:
+        if remote_path == named_conf_path or remote_path.endswith(".conf"):
+            by_path[remote_path] = content_bytes.decode("utf-8", errors="replace")
+    named_text = by_path.get(named_conf_path)
+    if named_text is None:
+        return []
+    parsed = parse_named_conf(
+        named_text,
+        source_path=named_conf_path,
+        file_loader=lambda p: by_path.get(p),
+    )
+    return list(dict.fromkeys(parsed.key_includes))
 
 
 def _run_remote_validation(
@@ -285,6 +384,7 @@ def _run_remote_validation(
     server_cfg: ServerConfig,
     stage_dir: str,
     zone_files: list[tuple[str, str]],
+    extra_key_paths: list[str] | None = None,
 ) -> None:
     """Validate staged configs on the target server before swapping live files."""
     inc_dir = server_cfg.paths.named_include_dir
@@ -292,10 +392,21 @@ def _run_remote_validation(
     data_rel = server_cfg.paths.named_data_dir.lstrip("/")
     stage_master = posixpath.join(stage_dir, data_rel, "master")
     stage_slave = posixpath.join(stage_dir, data_rel, "slave")
+    extra_copy_cmds: list[str] = []
+    for key_path in extra_key_paths or []:
+        staged_key = posixpath.join(stage_dir, key_path.lstrip("/"))
+        staged_key_dir = posixpath.dirname(staged_key)
+        key_q = shlex.quote(key_path)
+        extra_copy_cmds.append(
+            f"( [ -f {key_q} ] && mkdir -p {shlex.quote(staged_key_dir)} "
+            f"&& cp -f {key_q} {shlex.quote(staged_key)} || true )"
+        )
+    extra_suffix = (" && " + " && ".join(extra_copy_cmds)) if extra_copy_cmds else ""
     transport.run(
         f"mkdir -p {shlex.quote(stage_inc)} {shlex.quote(stage_master)} "
         f"{shlex.quote(stage_slave)} && "
-        f"cp -f {shlex.quote(inc_dir)}/*.key {shlex.quote(stage_inc)}/ 2>/dev/null || true",
+        f"(cp -f {shlex.quote(inc_dir)}/*.key {shlex.quote(stage_inc)}/ 2>/dev/null || true)"
+        f"{extra_suffix}",
         sudo=True,
     )
 
@@ -333,6 +444,7 @@ def _run_smoke_checks(
     config: VictorConfig,
     smoke_zones: list[str],
     smoke_domain: str,
+    secondary_retry_delays: tuple[float, ...] = (0.5, 1.0, 2.0),
 ) -> list[SmokeCheckResult]:
     checks: list[SmokeCheckResult] = []
 
@@ -354,9 +466,21 @@ def _run_smoke_checks(
         )
     )
 
+    delays: tuple[float, ...] = (
+        (0.0, *secondary_retry_delays) if server_cfg.role == "secondary" else (0.0,)
+    )
     for domain in smoke_zones:
-        soa_res = transport.run(f"dig @127.0.0.1 {shlex.quote(domain)} SOA +short +time=2 +tries=1")
-        soa_ok = soa_res.returncode == 0 and bool(soa_res.stdout.strip())
+        soa_res = CommandResult("", 1, "", "")
+        soa_ok = False
+        for delay in delays:
+            if delay > 0:
+                time.sleep(delay)
+            soa_res = transport.run(
+                f"dig @127.0.0.1 {shlex.quote(domain)} SOA +short +time=2 +tries=1"
+            )
+            soa_ok = soa_res.returncode == 0 and bool(soa_res.stdout.strip())
+            if soa_ok:
+                break
         checks.append(
             SmokeCheckResult(
                 server=server_name,
@@ -576,20 +700,23 @@ def deploy_workspace(
 ) -> DeployReport:
     """Deploy generated BIND9 & ISC DHCP configs atomically with auto-rollback."""
     gen_root = generated_dir or (base_dir / config.workspace.generated_dir)
-    targets, ddns_zones, deployed_serials = _load_verified_manifest_targets(
+    inv_dir = inventory_dir_path(config, base_dir)
+    loaded_inv = load_inventory(inv_dir) if inventory_exists(inv_dir) else None
+    targets, ddns_zones, deployed_serials, manifest_managed = _load_verified_manifest_targets(
         config,
         generated_dir=gen_root,
         server_filter=server_filter,
         allow_unvalidated=allow_unvalidated,
+        inventory=loaded_inv,
     )
     deploy_id = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
     report = DeployReport(deploy_id=deploy_id, dry_run=dry_run)
 
     managed_hostnames: set[str] = set()
-    inv_dir = inventory_dir_path(config, base_dir)
-    if inventory_exists(inv_dir):
-        inv = load_inventory(inv_dir)
-        for h in inv.hosts:
+    if manifest_managed is not None:
+        managed_hostnames = manifest_managed
+    elif loaded_inv is not None:
+        for h in loaded_inv.hosts:
             if h.status != "retired" and h.mode in ("static", "reserved"):
                 managed_hostnames.add(h.hostname.lower())
                 managed_hostnames.update(a.lower() for a in h.aliases)
@@ -622,15 +749,15 @@ def deploy_workspace(
 
                 if (
                     srv_cfg.role == "primary"
-                    and freeze_ddns
                     and existing is not None
                     and remote_path.endswith(".zone")
                 ):
                     zone_origin = posixpath.basename(remote_path)[: -len(".zone")]
+                    live_text = existing.decode("utf-8", errors="replace")
                     if zone_origin in ddns_zones:
                         spliced, added_cnt, new_serial = _splice_live_ddns_and_serial(
                             generated_text=content_bytes.decode("utf-8"),
-                            live_frozen_text=existing.decode("utf-8", errors="replace"),
+                            live_frozen_text=live_text,
                             zone_name=zone_origin,
                             managed_hostnames=managed_hostnames,
                         )
@@ -640,6 +767,20 @@ def deploy_workspace(
                             srv_res.warnings.append(
                                 f"Preserved {added_cnt} live DDNS record(s) in '{zone_origin}'."
                             )
+                        if not freeze_ddns:
+                            srv_res.warnings.append(
+                                f"DANGER (--no-freeze): deploying DDNS zone '{zone_origin}' "
+                                "without rndc freeze/thaw; uncommitted .jnl leases may be lost "
+                                "and BIND's journal can desynchronize."
+                            )
+                    else:
+                        bumped_text, new_serial, changed_live = _ensure_live_zone_serial(
+                            generated_text=content_bytes.decode("utf-8"),
+                            live_text=live_text,
+                            zone_name=zone_origin,
+                        )
+                        content_bytes = bumped_text.encode("utf-8") if changed_live else existing
+                        deployed_serials[zone_origin] = new_serial
 
                 diff = _compute_unified_diff(
                     server=srv_name,
@@ -786,20 +927,30 @@ def deploy_workspace(
             backups_by_server[srv_name] = (backup_dir, backed_up, created)
 
             # Safeguard on-host DNSSEC private/state keys & TSIG/rndc keys inside backup_dir/keys
-            # without storing secrets in Git (B2).
+            # without storing secrets in Git.
             if srv_cfg.role == "primary":
                 key_bak_dir = posixpath.join(backup_dir, "keys")
-                data_dir_q = shlex.quote(srv_cfg.paths.named_data_dir)
-                inc_dir_q = shlex.quote(srv_cfg.paths.named_include_dir)
-                tr.run(
-                    f"mkdir -p {shlex.quote(key_bak_dir)} && "
-                    f"chmod 700 {shlex.quote(key_bak_dir)} && "
-                    f"cp -p {data_dir_q}/K*.private {data_dir_q}/K*.key "
-                    f"{data_dir_q}/K*.state {data_dir_q}/dsset-* "
-                    f"{inc_dir_q}/*.key /etc/rndc.key "
-                    f"{shlex.quote(key_bak_dir)}/ 2>/dev/null || true",
+                dir_res = tr.run(
+                    f"mkdir -p {shlex.quote(key_bak_dir)} && chmod 700 {shlex.quote(key_bak_dir)}",
                     sudo=True,
                 )
+                if dir_res.returncode != 0:
+                    detail = (
+                        dir_res.stderr or dir_res.stdout
+                    ).strip() or f"exit {dir_res.returncode}"
+                    srv_res.warnings.append(
+                        f"Could not create key backup directory {key_bak_dir}: {detail}"
+                    )
+                else:
+                    data_dir_q = shlex.quote(srv_cfg.paths.named_data_dir)
+                    inc_dir_q = shlex.quote(srv_cfg.paths.named_include_dir)
+                    tr.run(
+                        f"cp -p {data_dir_q}/K*.private {data_dir_q}/K*.key "
+                        f"{data_dir_q}/K*.state {data_dir_q}/dsset-* "
+                        f"{inc_dir_q}/*.key /etc/rndc.key "
+                        f"{shlex.quote(key_bak_dir)}/ 2>/dev/null || true",
+                        sudo=True,
+                    )
 
             for remote_path, data in final_payloads[srv_name]:
                 staged_path = posixpath.join(stage_dir, remote_path.lstrip("/"))
@@ -814,6 +965,9 @@ def deploy_workspace(
                 server_cfg=srv_cfg,
                 stage_dir=stage_dir,
                 zone_files=zone_files,
+                extra_key_paths=_collect_staged_key_includes(
+                    final_payloads[srv_name], srv_cfg.paths.named_conf
+                ),
             )
             srv_res.validated = True
 
@@ -897,8 +1051,12 @@ def deploy_workspace(
                     raise RuntimeError(f"[{srv_name}] Post-deploy smoke test failed: {details}")
 
             report.succeeded = True
-        except Exception as exc:
-            report.error = str(exc)
+        except (Exception, KeyboardInterrupt) as exc:
+            report.error = (
+                "Deployment interrupted by user (KeyboardInterrupt)"
+                if isinstance(exc, KeyboardInterrupt) and not str(exc)
+                else str(exc)
+            )
             report.succeeded = False
             for srv_name in reversed(swapped_servers):
                 backup_dir, backed_up, created = backups_by_server[srv_name]

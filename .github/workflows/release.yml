@@ -36,8 +36,15 @@ jobs:
           docker pull networkboot/dhcpd:latest
           uv run pytest tests/integration -v -m integration
 
-      - name: Build Python wheel & sdist and verify CLI
+      - name: Build Python wheel & sdist and verify CLI and version tag match
         run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          MOD_VER=$(uv run python -c 'import victor; print(victor.__version__)')
+          if [ "$TAG_VER" != "$PKG_VER" ] || [ "$TAG_VER" != "$MOD_VER" ]; then
+            echo "Version mismatch: tag=$TAG_VER pyproject=$PKG_VER victor.__version__=$MOD_VER" >&2
+            exit 1
+          fi
           uv build
           uv run --no-project --with dist/*.whl victor version
 
@@ -111,9 +118,14 @@ jobs:
           GITEA_TOKEN: ${{ secrets.VICTOR_RELEASE_TOKEN || github.token }}
         run: |
           set -eu
+          AUTH_HEADER=$(printf '%s:%s' "${GITHUB_REPOSITORY_OWNER}" "${GITEA_TOKEN}" | base64 -w0)
+          CURL_RPM_CFG=$(mktemp)
+          trap 'rm -f "$CURL_RPM_CFG"' EXIT
+          chmod 600 "$CURL_RPM_CFG"
+          printf 'header = "Authorization: Basic %s"\n' "$AUTH_HEADER" > "$CURL_RPM_CFG"
           for rpm_file in upload/*.rpm; do
             RESP=$(curl -sS -w '\n%{http_code}' \
-              -u "${GITHUB_REPOSITORY_OWNER}:${GITEA_TOKEN}" \
+              -K "$CURL_RPM_CFG" \
               --upload-file "$rpm_file" \
               "${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/rpm/upload")
             CODE=$(printf '%s\n' "$RESP" | tail -n1)
@@ -151,8 +163,13 @@ jobs:
 
           PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[1], "body": sys.argv[2], "draft": False, "prerelease": sys.argv[3] == "true"}))' "$TAG" "$BODY" "$PRERELEASE")
 
+          CURL_CFG=$(mktemp)
+          trap 'rm -f "$CURL_CFG"' EXIT
+          chmod 600 "$CURL_CFG"
+          printf 'header = "Authorization: token %s"\n' "${GITEA_TOKEN}" > "$CURL_CFG"
+
           RESP=$(curl -sS -w '\n%{http_code}' \
-            -H "Authorization: token ${GITEA_TOKEN}" \
+            -K "$CURL_CFG" \
             -H "Content-Type: application/json" \
             -d "$PAYLOAD" \
             "${API_BASE}/releases")
@@ -160,28 +177,21 @@ jobs:
           JSON_BODY=$(printf '%s\n' "$RESP" | sed '$d')
 
           if [ "$CODE" = "409" ]; then
-            JSON_BODY=$(curl --fail -sS \
-              -H "Authorization: token ${GITEA_TOKEN}" \
-              "${API_BASE}/releases/tags/${TAG}")
+            JSON_BODY=$(curl --fail -sS -K "$CURL_CFG" "${API_BASE}/releases/tags/${TAG}")
           elif [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
             echo "Release creation failed (HTTP $CODE): $JSON_BODY" >&2
             exit 1
           fi
 
           RELEASE_ID=$(printf '%s' "$JSON_BODY" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
-          EXISTING_ASSETS=$(curl --fail -sS \
-            -H "Authorization: token ${GITEA_TOKEN}" \
-            "${API_BASE}/releases/${RELEASE_ID}/assets")
+          EXISTING_ASSETS=$(curl --fail -sS -K "$CURL_CFG" "${API_BASE}/releases/${RELEASE_ID}/assets")
           for asset in upload/*; do
             NAME=$(basename "$asset")
             OLD_ID=$(printf '%s' "$EXISTING_ASSETS" | python3 -c 'import json, sys; items=json.load(sys.stdin); print(next((str(a["id"]) for a in items if a.get("name")==sys.argv[1]), ""))' "$NAME")
             if [ -n "$OLD_ID" ]; then
-              curl --fail -sS -X DELETE \
-                -H "Authorization: token ${GITEA_TOKEN}" \
-                "${API_BASE}/releases/${RELEASE_ID}/assets/${OLD_ID}" >/dev/null
+              curl --fail -sS -X DELETE -K "$CURL_CFG" "${API_BASE}/releases/${RELEASE_ID}/assets/${OLD_ID}" >/dev/null
             fi
-            curl --fail-with-body -sS \
-              -H "Authorization: token ${GITEA_TOKEN}" \
+            curl --fail-with-body -sS -K "$CURL_CFG" \
               -F "attachment=@${asset}" \
               "${API_BASE}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
             echo "Uploaded $NAME to release $TAG"
