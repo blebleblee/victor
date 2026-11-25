@@ -622,3 +622,119 @@ def test_pull_redacts_secrets_regardless_of_include_queue_order(tmp_path: Path) 
     assert "<REDACTED_BY_VICTOR>" in by_remote["/var/lib/named/ddns.keys"]
     assert "STRAY_LEAK" not in by_remote["/var/lib/named/stray.keys"]
     assert "<REDACTED_BY_VICTOR>" in by_remote["/var/lib/named/stray.keys"]
+
+
+def test_pull_random_include_and_listing_orders_never_leak_secrets(tmp_path: Path) -> None:
+    import random
+
+    rng = random.Random(20261125)
+    for trial in range(15):
+        trial_dir = tmp_path / f"trial-{trial}"
+        secret_tokens = [f"SEC_{trial}_{i}_QUOTED" for i in range(4)] + [
+            f"SEC_{trial}_{i}_BARE" for i in range(4)
+        ]
+        all_paths = [
+            "/etc/named.conf.include",
+            "/etc/named.d/extra.inc",
+            "/etc/named.d/sub.conf",
+            "/var/lib/named/ddns.keys",
+            "/var/lib/named/stray.keys",
+            "/etc/bind/keys.inc",
+            "/etc/dhcpd.static",
+            "/etc/dhcpd.extra.inc",
+        ]
+        shuffled_targets = list(all_paths)
+        rng.shuffle(shuffled_targets)
+
+        files: dict[str, bytes] = {
+            "/etc/named.conf": (
+                b'options { directory "/var/lib/named"; };\n'
+                + b"".join(f'include "{p}";\n'.encode() for p in shuffled_targets[:3])
+            ),
+            "/etc/dhcpd.conf": (
+                b"subnet 192.168.0.0 netmask 255.255.254.0 {}\n"
+                + b"".join(f'include "{p}";\n'.encode() for p in shuffled_targets[3:5])
+            ),
+            "/var/lib/named/home.arpa.zone": b'$TTL 1D\nhost1 IN TXT "keep"\n',
+        }
+        for idx, path in enumerate(all_paths):
+            q_tok = secret_tokens[idx % 4]
+            b_tok = secret_tokens[4 + (idx % 4)]
+            next_inc = f'include "{shuffled_targets[(idx + 1) % len(shuffled_targets)]}";\n'
+            files[path] = (
+                next_inc.encode()
+                + f'key "k{idx}" {{ secret "{q_tok}"; }};\n'.encode()
+                + f"key bare{idx} {{ secret {b_tok}; }};\n".encode()
+            )
+
+        named_d_list = [p for p in all_paths if p.startswith("/etc/named.d/")]
+        named_data_list = [p for p in all_paths if p.startswith("/var/lib/named/")] + [
+            "/var/lib/named/home.arpa.zone"
+        ]
+        rng.shuffle(named_d_list)
+        rng.shuffle(named_data_list)
+
+        def _factory(
+            _srv: ServerConfig,
+            *,
+            f_map: dict[str, bytes] = files,
+            d_named: list[str] = named_d_list,
+            d_data: list[str] = named_data_list,
+        ) -> RemoteTransport:
+            return FakeTransport(
+                files=f_map,
+                dirs={"/etc/named.d": d_named, "/var/lib/named": d_data},
+                use_sudo=False,
+            )
+
+        cfg = VictorConfig.model_validate(
+            {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+        )
+        manifest = pull_snapshots(cfg, base_dir=trial_dir, transport_factory=_factory)
+        snap = manifest.servers["primary"]
+        assert not snap.failed_files
+        for f in snap.files:
+            raw = (trial_dir / "snapshots" / manifest.snapshot_id / f.local_rel_path).read_bytes()
+            for tok in secret_tokens:
+                assert tok.encode("utf-8") not in raw, f"Leaked {tok} in {f.remote_path}"
+
+
+def test_redact_preserves_utf16_and_non_utf8_bytes(tmp_path: Path) -> None:
+    utf16_payload = 'key "u16" { secret "UTF16_SECRET"; };\n'.encode("utf-16")
+    latin1_payload = (
+        b'# comment with non-utf8 bytes: \xe9\xfc\nkey "l1" { secret "LATIN1_SECRET"; };\n'
+    )
+
+    def factory(_server: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files={
+                "/etc/named.conf": (
+                    b'options { directory "/var/lib/named"; };\n'
+                    b'include "/etc/named.d/u16.conf";\n'
+                    b'include "/etc/named.d/latin1.conf";\n'
+                ),
+                "/etc/named.d/u16.conf": utf16_payload,
+                "/etc/named.d/latin1.conf": latin1_payload,
+            },
+            dirs={
+                "/etc/named.d": ["/etc/named.d/u16.conf", "/etc/named.d/latin1.conf"],
+                "/var/lib/named": [],
+            },
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    snap_dir = tmp_path / "snapshots" / manifest.snapshot_id / "primary" / "files"
+
+    saved_u16 = (snap_dir / "etc" / "named.d" / "u16.conf").read_bytes()
+    decoded_u16 = saved_u16.decode("utf-16")
+    assert "UTF16_SECRET" not in decoded_u16
+    assert "<REDACTED_BY_VICTOR>" in decoded_u16
+
+    saved_l1 = (snap_dir / "etc" / "named.d" / "latin1.conf").read_bytes()
+    assert b"\xe9\xfc" in saved_l1
+    assert b"LATIN1_SECRET" not in saved_l1
+    assert b"<REDACTED_BY_VICTOR>" in saved_l1

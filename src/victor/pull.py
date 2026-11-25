@@ -29,6 +29,10 @@ _INLINE_SECRET_RE = re.compile(
     r'(\bsecret\s+)(?:"[^"\r\n]+"|[^\s;{}\r\n]+)(\s*;)',
     re.IGNORECASE,
 )
+_INLINE_SECRET_BYTES_RE = re.compile(
+    rb'(\bsecret\s+)(?:"[^"\r\n]+"|[^\s;{}\r\n]+)(\s*;)',
+    re.IGNORECASE,
+)
 
 
 def _allocate_unique_timestamp_dir(
@@ -95,17 +99,36 @@ def _should_skip_remote_file(remote_path: str) -> bool:
     return is_secret_or_artifact_path(remote_path)
 
 
+def _detect_bom_encoding(data: bytes) -> str | None:
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    return None
+
+
 def _redact_inline_secrets(
     remote_path: str, data: bytes, *, force_redact: bool = False
 ) -> tuple[bytes, int]:
-    """Scrub inline `secret "...";` values from pulled non-zone text files before Git storage."""
-    if not force_redact and (remote_path.endswith(".zone") or b"\x00" in data):
+    """Scrub inline `secret "...";` values from pulled non-zone text files preserving encoding."""
+    if not force_redact and remote_path.endswith(".zone"):
         return data, 0
-    text = data.decode("utf-8", errors="replace")
-    redacted, count = _INLINE_SECRET_RE.subn(r'\1"<REDACTED_BY_VICTOR>"\2', text)
+
+    bom_enc = _detect_bom_encoding(data)
+    if bom_enc is not None:
+        text = data.decode(bom_enc, errors="replace")
+        redacted, count = _INLINE_SECRET_RE.subn(r'\1"<REDACTED_BY_VICTOR>"\2', text)
+        if count == 0:
+            return data, 0
+        return redacted.encode(bom_enc), count
+
+    if not force_redact and b"\x00" in data:
+        return data, 0
+
+    redacted_bytes, count = _INLINE_SECRET_BYTES_RE.subn(rb'\1"<REDACTED_BY_VICTOR>"\2', data)
     if count == 0:
         return data, 0
-    return redacted.encode("utf-8"), count
+    return redacted_bytes, count
 
 
 def _write_snapshot_bytes(

@@ -448,3 +448,94 @@ def test_audit_dnssec_and_extra_hypervisor_zones(tmp_path: Path) -> None:
     assert bad_by_id["bind.zone.home.arpa.dnssec_policy"].severity == "fail"
     assert bad_by_id["bind.zone.home.arpa.inline_signing"].severity == "warn"
     assert bad_by_id["live.bind.dnssec_keys.home.arpa"].severity == "fail"
+
+
+def test_audit_bind_zone_acls_records_and_inventory_drift_edges(tmp_path: Path) -> None:
+    snap_id = "20261125T093000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    snap_root = snaps / snap_id
+
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/etc/named.conf",
+        """
+        options {
+            directory "/var/lib/named";
+            forwarders { 127.0.0.1 port 5353; };
+            forward first;
+        };
+        include "/etc/named.d/missing.conf";
+        zone "home.arpa" IN {
+            type master;
+            file "master/home.arpa.zone";
+            allow-transfer { any; };
+            dnssec-policy "default";
+        };
+        zone "lab.home.arpa" IN {
+            type master;
+            file "master/missing.zone";
+        };
+        zone "0.168.192.in-addr.arpa" IN {
+            type slave;
+            masters { 192.168.0.2; };
+        };
+        """,
+    )
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/var/lib/named/master/home.arpa.zone",
+        """$TTL 1D
+@ IN DNSKEY 257 3 13 AwEAA==
+dup IN A 192.168.0.50
+dup IN A 192.168.0.51
+ext IN A 10.10.10.10
+bad IN A not_an_ip
+""",
+    )
+    _write_snapshot_file(
+        snap_root,
+        "secondary",
+        "/etc/named.conf",
+        """
+        options { directory "/var/lib/named"; };
+        zone "home.arpa" IN { type slave; };
+        zone "lab.home.arpa" IN { type master; file "master/wrong.zone"; };
+        """,
+    )
+    _write_diag_file(snap_root, "primary", "services.txt", "inactive\nactive\n")
+    _write_diag_file(snap_root, "primary", "sockets.txt", "udp 127.0.0.1:9999\n")
+
+    inv_dir = tmp_path / "inventory"
+    inv_dir.mkdir()
+    (inv_dir / "network.yaml").write_text(
+        "subnet_cidr: 192.168.100.0/24\nmain_domain: other.arpa\nlab_domain: lab.other.arpa\n",
+        encoding="utf-8",
+    )
+    (inv_dir / "rooms.yaml").write_text("rooms: {}\n", encoding="utf-8")
+    (inv_dir / "hosts.yaml").write_text("hosts: []\n", encoding="utf-8")
+
+    report = audit_workspace(_base_config(), base_dir=tmp_path)
+    by_pair = {(f.server, f.check_id): f for f in report.findings}
+    assert by_pair[("primary", "bind.includes")].severity == "warn"
+    assert by_pair[("primary", "adguard.forward_mode")].severity == "warn"
+    assert by_pair[("secondary", "adguard.forwarders")].severity == "fail"
+    assert by_pair[("primary", "bind.zone.0.168.192.in-addr.arpa.type")].severity == "fail"
+    assert by_pair[("primary", "bind.zone.home.arpa.transfer_acl")].severity == "warn"
+    assert by_pair[("primary", "bind.zone.home.arpa.notify")].severity == "info"
+    assert by_pair[("primary", "bind.zone.home.arpa.ddns")].severity == "warn"
+    assert by_pair[("primary", "bind.zonefile.home.arpa.soa")].severity == "fail"
+    assert by_pair[("primary", "bind.zonefile.home.arpa.legacy_dnskey")].severity == "info"
+    assert by_pair[("primary", "bind.zonefile.home.arpa.multi_a")].severity == "info"
+    assert by_pair[("primary", "bind.zonefile.home.arpa.subnet")].severity == "info"
+    assert by_pair[("primary", "bind.zonefile.home.arpa.a_syntax")].severity == "fail"
+    assert by_pair[("primary", "bind.zonefile.lab.home.arpa")].severity == "fail"
+    assert by_pair[("secondary", "bind.zone.home.arpa.masters")].severity == "fail"
+    assert by_pair[("secondary", "bind.zone.lab.home.arpa.type")].severity == "fail"
+    assert by_pair[("primary", "dhcp.dhcpd_conf")].severity == "fail"
+    assert by_pair[("primary", "runtime.services")].severity == "warn"
+    assert by_pair[("primary", "runtime.adguard_socket")].severity == "warn"
+    assert by_pair[("inventory", "inventory.network_drift")].severity == "warn"

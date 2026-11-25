@@ -32,7 +32,7 @@ jobs:
 
       - name: Pull validation containers & run Docker integration tests
         run: |
-          docker pull internetsystemsconsortium/bind9:9.18
+          docker pull internetsystemsconsortium/bind9@sha256:1ffb29c718ee2540c5643c1e8166629a07bbd505f99107baae535e9f86eb7eef
           docker pull networkboot/dhcpd@sha256:e99bbfbd6fb2f7e19fa4ce18aeebea02ab6377d6e909adc2b303a694edfb7219
           uv run pytest tests/integration -v -m integration
 
@@ -50,7 +50,7 @@ jobs:
 
       - name: Build self-contained tarball and RPM inside SLES 15.6 container
         env:
-          SLES_BUILDER_IMAGE: ${{ vars.SLES_BUILDER_IMAGE || 'registry.suse.com/bci/bci-base:15.6' }}
+          SLES_BUILDER_IMAGE: ${{ vars.SLES_BUILDER_IMAGE || 'registry.suse.com/bci/bci-base@sha256:c4bd6f1a43a3d80e9345e75a0e115e9a34daee55120ad4ba2f14d71bd29ba1eb' }}
         run: |
           set -eu
           VERSION="${GITHUB_REF_NAME#v}"
@@ -101,7 +101,7 @@ jobs:
           fi
           rpmsign --addsign /work/upload/*.rpm
           EOF
-          CID=$(docker create registry.suse.com/bci/bci-base:15.6 /bin/sh /work/gpg-work/sign.sh)
+          CID=$(docker create registry.suse.com/bci/bci-base@sha256:c4bd6f1a43a3d80e9345e75a0e115e9a34daee55120ad4ba2f14d71bd29ba1eb /bin/sh /work/gpg-work/sign.sh)
           trap 'docker rm -f "$CID" >/dev/null 2>&1 || true; rm -rf gpg-work' EXIT
           docker cp . "$CID":/work
           docker start -a "$CID"

@@ -48,7 +48,10 @@ from victor.parsers.bind import (
 )
 from victor.parsers.dhcpd import parse_dhcpd_conf
 
-DEFAULT_BIND9_IMAGE = os.environ.get("VICTOR_BIND9_IMAGE", "internetsystemsconsortium/bind9:9.18")
+DEFAULT_BIND9_IMAGE = os.environ.get(
+    "VICTOR_BIND9_IMAGE",
+    "internetsystemsconsortium/bind9@sha256:1ffb29c718ee2540c5643c1e8166629a07bbd505f99107baae535e9f86eb7eef",
+)
 DEFAULT_DHCPD_IMAGE = os.environ.get(
     "VICTOR_DHCPD_IMAGE",
     "networkboot/dhcpd@sha256:e99bbfbd6fb2f7e19fa4ce18aeebea02ab6377d6e909adc2b303a694edfb7219",
