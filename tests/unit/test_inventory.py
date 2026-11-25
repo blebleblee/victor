@@ -305,12 +305,12 @@ def test_extra_zone_allocation_rooms_and_reserved_server_ips() -> None:
     # Extra-zone room preserves its default_zone and subnet bounds.
     add_room(
         inv,
-        room_id="vmhost-vms",
+        room_id="vm-pool",
         start_ip=ipaddress.IPv4Address("192.168.50.10"),
         end_ip=ipaddress.IPv4Address("192.168.50.20"),
         default_zone="vmhost.lab.home.arpa",
     )
-    assert inv.rooms["vmhost-vms"].default_zone == "vmhost.lab.home.arpa"
+    assert inv.rooms["vm-pool"].default_zone == "vmhost.lab.home.arpa"
 
     with pytest.raises(AllocationError, match="Unknown zone"):
         add_room(
@@ -341,6 +341,4 @@ def test_extra_zone_allocation_rooms_and_reserved_server_ips() -> None:
     assert lan_host.host.ip == ipaddress.IPv4Address("192.168.0.4")
 
     summary = compute_subnet_summary(inv, reserved_ips=[ipaddress.IPv4Address("192.168.0.2")])
-    assert (
-        summary.assigned_host_ips == 1
-    )  # vm1 in 192.168.50/24 does not reduce 192.168.0/23 count
+    assert summary.assigned_host_ips == 1  # vm1 in 192.168.50/24 does not reduce 192.168.0/23 count

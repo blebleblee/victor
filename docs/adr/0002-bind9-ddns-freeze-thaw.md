@@ -17,5 +17,5 @@ When pulling or deploying a DDNS-enabled zone:
 
 ## Consequences
 
-- **Positive:** Preserves single-zone ergonomics (main + `lab`) with full DDNS support while keeping readable zone files tracked in Gitea.
+- **Positive:** Preserves single-zone ergonomics (main + `lab`) with full DDNS support while keeping readable zone files tracked in Git.
 - **Negative:** Requires working `rndc` access on the primary DNS server during pull/deploy and careful serial/lease preservation logic covered by unit and Docker integration tests.

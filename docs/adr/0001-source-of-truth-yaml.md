@@ -9,7 +9,7 @@ Hand-edited BIND9 zone files and ISC DHCP `dhcpd.conf` files drift over time, es
 
 ## Decision
 
-Victor uses schema-validated YAML files tracked in Git (pushed to Gitea) as the single Source of Truth for:
+Victor uses schema-validated YAML files tracked in Git (pushed to your Git remote) as the single Source of Truth for:
 - Global network topology (`/23` subnet, zones, DNS/DHCP service parameters, AdGuard upstream addresses)
 - Room definitions (soft IP ranges, descriptions, overflow rules)
 - Host inventory (MACs, IPs, hostnames, zone membership, static/reserved/dynamic mode, lifecycle status)

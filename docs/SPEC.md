@@ -11,7 +11,7 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 - Cluttered or exhausted per-room IP blocks within the shared `/23` LAN subnet.
 - Friction reconciling unknown, firewalled, or temporarily offline devices discovered on the LAN.
 
-**Victor** is a CLI tool that establishes a Git-tracked YAML Source of Truth (synced with Gitea), audits service health and config correctness, reconciles LAN discoveries safely, renders deterministic primary/secondary configs, validates them locally and remotely, and deploys atomically over SSH with automatic rollback.
+**Victor** is a CLI tool that establishes a Git-tracked YAML Source of Truth (synced with your Git remote), audits service health and config correctness, reconciles LAN discoveries safely, renders deterministic primary/secondary configs, validates them locally and remotely, and deploys atomically over SSH with automatic rollback.
 
 ---
 
@@ -44,7 +44,7 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 | **DNS (`named.service`)** | Master (`/etc/named.conf`, `/etc/named.d/`, `/var/lib/named/`) for main zone, `lab` subzone, `extra_zones`, and `/24` reverse PTR zones; accepts DHCP DDNS updates; forwards internet queries to local AdGuard container | Slave/secondary via `AXFR`/NOTIFY; forwards internet queries to local AdGuard container |
 | **Upstream DNS** | Containerized AdGuard Home (local port) | Containerized AdGuard Home (local port) |
 | **DHCP (`dhcpd.service`)** | Failover primary (`/etc/dhcpd.conf`, `/etc/sysconfig/dhcpd`, `/var/lib/dhcp/db/dhcpd.leases`); `/23` dynamic pool + static host reservations | Failover secondary; `/23` dynamic pool + mirrored static host reservations |
-| **Tracking** | Local Git repo pushed to Gitea | Synchronized via Victor SSH deploy |
+| **Tracking** | Local Git repo pushed to remote | Synchronized via Victor SSH deploy |
 
 ---
 
@@ -54,7 +54,7 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 | :--- | :--- |
 | `victor doctor` | Check local dependencies (`git`, `ssh`, `docker`, `nmap`) and optional SSH connectivity (`--config`) |
 | `victor init` | Initialize a Victor workspace (`victor.yaml`, `.gitignore`, `inventory/`, `snapshots/`, `generated/`) |
-| `victor pull` | Pull configs, leases, and ARP state from primary & secondary over SSH (with `rndc freeze/thaw`, `dhcpd.conf` `include` support, key/DNSSEC exclusions, and secret redaction) |
+| `victor pull` | Pull configs, leases, and ARP state from primary & secondary over SSH (with `rndc freeze/thaw`, `named.conf`/`dhcpd.conf`/zone `$INCLUDE` support, key/DNSSEC exclusions, and secret redaction) |
 | `victor backup-keys` | Back up DNSSEC `K*.private`/`.key`/`.state`, `dsset-*`, TSIG, and `rndc.key` files outside Git (`0700`/`0600`) |
 | `victor audit` | Audit pulled/generated service configs (BIND, `dnssec-policy`/`inline-signing`, AdGuard forwarder, DHCP failover, `extra_zones`) and inventory constraints |
 | `victor import` | Bootstrap/update `inventory/*.yaml` from the latest pulled configs |
@@ -75,5 +75,5 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 5. **Slice 4 (Done):** `victor discover` multi-source reconciliation (`leases` + `ip neigh` + optional scan).
 6. **Slice 5 (Done):** Jinja2 config generators (`victor build`) + Dockerized `bind9` / `isc-dhcp-server` integration tests.
 7. **Slice 6 (Done):** `victor deploy` atomic SSH upload, `rndc freeze/thaw`, smoke tests, and automatic rollback.
-8. **Slice 7 (Done):** Hardening, Gitea SLES 15 RPM/release packaging, user guide, and troubleshooting runbook.
+8. **Slice 7 (Done):** Hardening, SLES 15 RPM/release packaging, user guide, and troubleshooting runbook.
 9. **Slices A–C (Done):** `dhcpd.conf` `include` & FQDN zone import, BIND9 `dnssec-policy`/`inline-signing` support + `victor backup-keys`, and separate `lab` / hypervisor `extra_zones` with routed subnets, parent `NS` delegations, and multi-zone `/24` PTR generation.

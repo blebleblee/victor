@@ -736,7 +736,7 @@ def test_deploy_backs_up_primary_keys_and_smokes_extra_zones(tmp_path: Path) -> 
             "/etc/dhcpd.conf": b"# old dhcpd\n",
         }
         if srv.role == "primary":
-            files["/var/lib/named/Khome.arpa.+013+21026.private"] = b"KEY"
+            files["/var/lib/named/Khome.arpa.+013+12345.private"] = b"KEY"
         tr = FakeDeployTransport(srv, files=files)
         transports[srv.role] = tr
         return tr

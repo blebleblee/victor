@@ -11,7 +11,7 @@ This guide walks through setting up **Victor** for a dual-server SLES 15 homelab
 ### Workstation
 - Python 3.12+ (or [`uv`](https://docs.astral.sh/uv/))
 - `git` and `ssh` (`~/.ssh/config` supports `HostName`, `Port`, `User`, `IdentityFile`, and `ProxyCommand`; `ProxyJump` and `Include` are not parsed by Paramiko). Host keys must exist in `~/.ssh/known_hosts` unless `strict_host_key_checking: false` is set in `victor.yaml`.
-- Optional: `docker` (for container validation during `victor build`) and `nmap` (for `victor discover --scan`)
+- Optional: `docker` (for container validation during `victor build               # add --require-validation to fail if native/Docker validators are unavailable`) and `nmap` (for `victor discover --scan`)
 
 ### Target SLES 15 Servers (Primary & Secondary NUC)
 If Victor connects as a non-root SSH user with `use_sudo: true`:
@@ -58,7 +58,7 @@ git init
 victor init .
 ```
 
-To install directly on SLES 15 from the Gitea RPM registry (self-contained Python 3.12 bundle under `/usr/lib/victor`, zero system Python dependencies). On the first install, trust the Gitea repository signing key with `--gpg-auto-import-keys` (or accept it interactively when prompted; if individual RPM signing is disabled, `zypper` verifies packages through the signed repository metadata over HTTPS), or extract the standalone `victor-*-linux-x86_64.tar.gz` release tarball:
+To install directly on SLES 15 from an RPM package registry (self-contained Python 3.12 bundle under `/usr/lib/victor`, zero system Python dependencies). On the first install, trust the repository signing key with `--gpg-auto-import-keys` (or accept it interactively when prompted; if individual RPM signing is disabled, `zypper` verifies packages through the signed repository metadata over HTTPS), or extract the standalone `victor-*-linux-x86_64.tar.gz` release tarball:
 
 ```bash
 zypper addrepo https://<git-host>/api/packages/<owner>/rpm.repo
@@ -142,7 +142,7 @@ After pulling fresh leases and ARP tables (`victor pull`), reconcile unknown, re
 
 ```bash
 victor discover --dry-run
-victor discover            # or add --scan for active nmap sweep
+victor discover            # or add --scan for active nmap sweep, --keep-active to preserve active hosts, --all for full table
 ```
 
 - Unknown devices are added with `status: pending` (never immediately altering static configs).
@@ -155,20 +155,20 @@ victor host promote smart-tv --room living-room
 victor host retire old-device
 ```
 
-Commit `inventory/*.yaml` changes to Git and push to your Gitea remote.
+Commit `inventory/*.yaml` changes to Git and push to your Git remote.
 
 ---
 
 ## 6. Build, Validate & Deploy Safely
 
-Always run `victor pull` before rebuilding so `victor build` computes monotonic SOA serials and preserves recent live DDNS records cleanly. Generate deterministic primary and secondary configs (`named.conf` including any `dnssec-policy` blocks, `/etc/named.d/victor-zones.conf` with per-zone `dnssec-policy`/`key-directory`/`inline-signing`, `main`, `lab`, `extra_zones`, and `/24` reverse PTR zones, and `dhcpd.conf`):
+Always run `victor pull` before rebuilding so `victor build               # add --require-validation to fail if native/Docker validators are unavailable` computes monotonic SOA serials and preserves recent live DDNS records cleanly. Generate deterministic primary and secondary configs (`named.conf` including any `dnssec-policy` blocks, `/etc/named.d/victor-zones.conf` with per-zone `dnssec-policy`/`key-directory`/`inline-signing`, `main`, `lab`, `extra_zones`, and `/24` reverse PTR zones, and `dhcpd.conf`):
 
 ```bash
 victor pull
-victor build
+victor build               # add --require-validation to fail if native/Docker validators are unavailable
 ```
 
-> **Important (`named.conf` & zone `$INCLUDE` flattening):** `victor build` renders `/etc/named.conf` wholesale from Victor's modeled options, `dnssec-policy` blocks, DDNS keys, and `victor-zones.conf` include. Unmodeled statements from hand-edited configs (such as custom `acl`, `logging`, `controls`, `managed-keys`, or SLES `/etc/named.conf.include`) are not preserved, and imported zone `$INCLUDE` records are flattened inline into generated master zone files (dropping `$INCLUDE` directives while leaving old server include files untouched and unused after deploy). For legacy `K*.key` DNSSEC includes skipped during `victor pull`, migrate to `dnssec-policy` and update records in `inventory/network.yaml` rather than editing old include files on the host — always inspect `victor deploy --dry-run` carefully before applying.
+> **Important (`named.conf` & zone `$INCLUDE` flattening):** `victor build               # add --require-validation to fail if native/Docker validators are unavailable` renders `/etc/named.conf` wholesale from Victor's modeled options, `dnssec-policy` blocks, DDNS keys, and `victor-zones.conf` include. Unmodeled statements from hand-edited configs (such as custom `acl`, `logging`, `controls`, `managed-keys`, or SLES `/etc/named.conf.include`) are not preserved, and imported zone `$INCLUDE` records are flattened inline into generated master zone files (dropping `$INCLUDE` directives while leaving old server include files untouched and unused after deploy). For legacy `K*.key` DNSSEC includes skipped during `victor pull`, migrate to `dnssec-policy` and update records in `inventory/network.yaml` rather than editing old include files on the host — always inspect `victor deploy --dry-run` carefully before applying.
 
 Preview diffs against the live servers, then deploy with automatic backup (including on-host primary key backups to `<backup_dir>/keys/`), pre-flight validation, `rndc freeze/thaw` (BIND9 re-signs `inline-signing` zones automatically on thaw/reload), smoke tests, and auto-rollback:
 
@@ -179,6 +179,6 @@ victor deploy
 
 Useful deploy flags:
 - `--force-reload`: back up, reload `named.service`, and restart `dhcpd.service` even if no files changed.
-- `--allow-unvalidated`: deploy a build generated with `victor build --no-validate` (blocked by default).
+- `--allow-unvalidated`: deploy a build generated with `victor build               # add --require-validation to fail if native/Docker validators are unavailable --no-validate` (blocked by default).
 - `--smoke-domain <domain>`: override the domain queried via `dig` for the AdGuard upstream smoke test (default `.`).
 - `--no-freeze` **(DANGEROUS)**: skips `rndc freeze`/`thaw` around DDNS zones. Unflushed `.jnl` leases can be lost and overwriting an active journal file can desynchronize BIND9. Use only when DDNS is not actively writing.

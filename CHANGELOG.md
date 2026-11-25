@@ -4,18 +4,6 @@ All notable changes to Victor are documented in this file.
 
 ## [Unreleased]
 
-### Fixed
-- **DHCP & BIND9 parser hardening (`src/victor/parsers/dhcpd.py`, `src/victor/parsers/bind.py`, `src/victor/pull.py`):**
-  - Prevented infinite loops in `parse_dhcpd_conf` and `parse_dhcpd_leases` when nested `{ ... }` conditionals (e.g. PXE `if`/`else`, `on commit`) or unmatched `}` appear inside `host`, `pool`, `failover peer`, `zone`, `lease`, or top-level blocks, and parsed bare subnet-level `range` statements into implicit pools.
-  - Recognized TTLs before arbitrary DNS RR types (such as `SSHFP`, `HTTPS`, `TLSA`, `DS`), exposed `extract_zone_includes` publicly, exempted pulled zone `$INCLUDE` files from inline secret scrubbing, followed nested zone `$INCLUDE`s in `victor pull`/`build`/`deploy` (resolving against live `named.conf`'s `directory` on deploy) and refused import on missing zone includes (with legacy `K*.key` migration guidance toward `legacy_dnskey`/`dnssec-policy`) unless `--allow-missing-includes` is passed, used stack-based cycle detection so repeated non-cyclic `$INCLUDE`s succeed, scoped `$TTL` per included file, lowercased `named.conf` zone keys, preserved split `view` declarations without silent overwrites, and preserved backslash/quote escapes in `dnssec-policy` strings.
-- **Importer & builder record safety (`src/victor/importer.py`, `src/victor/build.py`):**
-  - Qualified imported `primary_ns`, `admin_email`, and apex `nameservers` (plus inherited zone metadata in `victor build`) to trailing-dot FQDNs so relative names never leak across `lab`, `extra_zones`, or reverse zones.
-  - Preserved cross-zone shared-IP `A` records as `ZoneExtraRecord` entries with a warning instead of silently dropping them, and surfaced zone-parser warnings and view-collision warnings during import.
-- **DNSSEC audit & extra-zone IP allocation (`src/victor/audit_bind.py`, `src/victor/allocator.py`, `src/victor/hosts.py`, `src/victor/inventory.py`, `src/victor/config.py`, `src/victor/cli.py`):**
-  - Updated DNSSEC audit rules to recognize built-in `dnssec-policy "none"`, treat `allow-update { none; };` as static rather than dynamic, check `inline-signing yes;` on static non-`none` zones rather than dynamic DDNS zones, and trigger `legacy_dnskey` on skipped legacy key zone `$INCLUDE` files.
-  - Wired extra-zone routed subnets, `victor room add --zone <extra>` zone preservation/bounds, and `victor.yaml` server IPv4 reservations into host allocation, room summaries, and CLI commands.
-  - Omitted ISC DHCP `failover peer` declarations during `victor build` when no dynamic DHCP pools are configured (satisfying `dhcpd -t` sanity checks), and passed `dhcp.failover.configured` in `victor audit` (`src/victor/audit_dhcp.py`) when neither server defines dynamic pools.
-
 ## [0.2.0] - 2026-11-25
 
 ### Added
@@ -51,6 +39,16 @@ All notable changes to Victor are documented in this file.
   - Updated `victor init` to generate a workspace `.gitignore` excluding key material, `.env*`, `victor.local.yaml`, and `generated/`.
 
 ### Fixed
+- **DHCP & BIND9 parser hardening (`src/victor/parsers/dhcpd.py`, `src/victor/parsers/bind.py`, `src/victor/pull.py`):**
+  - Prevented infinite loops in `parse_dhcpd_conf` and `parse_dhcpd_leases` when nested `{ ... }` conditionals (e.g. PXE `if`/`else`, `on commit`) or unmatched `}` appear inside `host`, `pool`, `failover peer`, `zone`, `lease`, or top-level blocks, and parsed bare subnet-level `range` statements into implicit pools.
+  - Recognized TTLs before arbitrary DNS RR types (such as `SSHFP`, `HTTPS`, `TLSA`, `DS`), exposed `extract_zone_includes` publicly, exempted pulled zone `$INCLUDE` files from inline secret scrubbing, followed nested zone `$INCLUDE`s in `victor pull`/`build`/`deploy` (resolving against live `named.conf`'s `directory` on deploy) and refused import on missing zone includes (with legacy `K*.key` migration guidance toward `legacy_dnskey`/`dnssec-policy`) unless `--allow-missing-includes` is passed, used stack-based cycle detection so repeated non-cyclic `$INCLUDE`s succeed, scoped `$TTL` per included file, lowercased `named.conf` zone keys, preserved split `view` declarations without silent overwrites, and preserved backslash/quote escapes in `dnssec-policy` strings.
+- **Importer & builder record safety (`src/victor/importer.py`, `src/victor/build.py`):**
+  - Qualified imported `primary_ns`, `admin_email`, and apex `nameservers` (plus inherited zone metadata in `victor build`) to trailing-dot FQDNs so relative names never leak across `lab`, `extra_zones`, or reverse zones.
+  - Preserved cross-zone shared-IP `A` records as `ZoneExtraRecord` entries with a warning instead of silently dropping them, and surfaced zone-parser warnings and view-collision warnings during import.
+- **DNSSEC audit & extra-zone IP allocation (`src/victor/audit_bind.py`, `src/victor/allocator.py`, `src/victor/hosts.py`, `src/victor/inventory.py`, `src/victor/config.py`, `src/victor/cli.py`):**
+  - Updated DNSSEC audit rules to recognize built-in `dnssec-policy "none"`, treat `allow-update { none; };` as static rather than dynamic, check `inline-signing yes;` on static non-`none` zones rather than dynamic DDNS zones, and trigger `legacy_dnskey` on skipped legacy key zone `$INCLUDE` files.
+  - Wired extra-zone routed subnets, `victor room add --zone <extra>` zone preservation/bounds, and `victor.yaml` server IPv4 reservations into host allocation, room summaries, and CLI commands.
+  - Omitted ISC DHCP `failover peer` declarations during `victor build` when no dynamic DHCP pools are configured (satisfying `dhcpd -t` sanity checks), and passed `dhcp.failover.configured` in `victor audit` (`src/victor/audit_dhcp.py`) when neither server defines dynamic pools.
 - **Transactional build & deploy correctness (`src/victor/build.py`, `src/victor/deploy.py`, `src/victor/templates/named_zones.conf.j2`):**
   - Bumped SOA serials above live primary serials for **all** modified primary zone files (including non-DDNS `lab`/`extra_zones`) so secondary AXFR always picks up same-day rebuilds without an intermediate `victor pull`.
   - Kept live `DHCID` splicing and live SOA serial bumping active even under `deploy --no-freeze`, while emitting an explicit danger warning in deploy results, CLI `--no-freeze` help text, and documentation.

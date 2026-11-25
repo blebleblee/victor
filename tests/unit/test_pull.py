@@ -362,8 +362,8 @@ def test_pull_follows_dhcpd_includes_and_skips_dnssec_private_artifacts(tmp_path
                 "/var/lib/named/example.home": b"$TTL 1D\n",
                 "/var/lib/named/example.home.signed": b"signed-data",
                 "/var/lib/named/example.home.jbk": b"jbk-data",
-                "/var/lib/named/Kexample.home.+013+21026.private": b"PRIVATE_KEY_MATERIAL",
-                "/var/lib/named/Kexample.home.+013+21026.state": b"state-data",
+                "/var/lib/named/Kexample.home.+013+12345.private": b"PRIVATE_KEY_MATERIAL",
+                "/var/lib/named/Kexample.home.+013+12345.state": b"state-data",
             },
             dirs={
                 "/etc/named.d": [],
@@ -371,8 +371,8 @@ def test_pull_follows_dhcpd_includes_and_skips_dnssec_private_artifacts(tmp_path
                     "/var/lib/named/example.home",
                     "/var/lib/named/example.home.signed",
                     "/var/lib/named/example.home.jbk",
-                    "/var/lib/named/Kexample.home.+013+21026.private",
-                    "/var/lib/named/Kexample.home.+013+21026.state",
+                    "/var/lib/named/Kexample.home.+013+12345.private",
+                    "/var/lib/named/Kexample.home.+013+12345.state",
                 ],
             },
             use_sudo=False,
@@ -392,8 +392,8 @@ def test_pull_follows_dhcpd_includes_and_skips_dnssec_private_artifacts(tmp_path
         "/etc/rndc.key",
         "/var/lib/named/example.home.signed",
         "/var/lib/named/example.home.jbk",
-        "/var/lib/named/Kexample.home.+013+21026.private",
-        "/var/lib/named/Kexample.home.+013+21026.state",
+        "/var/lib/named/Kexample.home.+013+12345.private",
+        "/var/lib/named/Kexample.home.+013+12345.state",
     ):
         assert forbidden not in pulled_paths
 

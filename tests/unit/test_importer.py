@@ -226,7 +226,8 @@ zone "example.home" { type master; file "/var/lib/named/example.home"; };
     )
     (files / "var" / "lib" / "named" / "example.home").write_text(
         """$TTL 86400
-example.home.        IN SOA  primary.example.home. root.primary.example.home. ( 2024124532 10800 3600 604800 86400 )
+example.home. IN SOA primary.example.home. root.primary.example.home. (
+    2024124532 10800 3600 604800 86400 )
                 NS      primary.example.home.
 host1.example.home.  A       192.168.10.6
 primary.example.home.    A       192.168.10.2
@@ -275,7 +276,9 @@ include "/etc/dhcpd.static";
     assert ("nas", "main") in by_name
     assert by_name[("host1", "main")].ip == ipaddress.IPv4Address("192.168.10.6")
     assert by_name[("primary", "main")].aliases == ["dns1"]
-    assert [r.owner for r in inv.network.zones["main"].extra_records] == ["vmhost.lab.example.home."]
+    assert [r.owner for r in inv.network.zones["main"].extra_records] == [
+        "vmhost.lab.example.home."
+    ]
 
 
 def test_import_dnssec_policies_and_extra_hypervisor_zones(tmp_path: Path) -> None:
