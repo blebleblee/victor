@@ -166,7 +166,7 @@ victor pull
 victor build
 ```
 
-> **Important (`named.conf` replacement):** `victor build` renders `/etc/named.conf` wholesale from Victor's modeled options, `dnssec-policy` blocks, DDNS keys, and `victor-zones.conf` include. Unmodeled statements from hand-edited configs (such as custom `acl`, `logging`, `controls`, `managed-keys`, or SLES `/etc/named.conf.include`) are not preserved — always inspect the `victor deploy --dry-run` diff carefully before applying.
+> **Important (`named.conf` & zone `$INCLUDE` flattening):** `victor build` renders `/etc/named.conf` wholesale from Victor's modeled options, `dnssec-policy` blocks, DDNS keys, and `victor-zones.conf` include. Unmodeled statements from hand-edited configs (such as custom `acl`, `logging`, `controls`, `managed-keys`, or SLES `/etc/named.conf.include`) are not preserved, and imported zone `$INCLUDE` records are flattened inline into generated master zone files (dropping `$INCLUDE` directives while leaving old server include files untouched and unused after deploy). For legacy `K*.key` DNSSEC includes skipped during `victor pull`, migrate to `dnssec-policy` and update records in `inventory/network.yaml` rather than editing old include files on the host — always inspect `victor deploy --dry-run` carefully before applying.
 
 Preview diffs against the live servers, then deploy with automatic backup (including on-host primary key backups to `<backup_dir>/keys/`), pre-flight validation, `rndc freeze/thaw` (BIND9 re-signs `inline-signing` zones automatically on thaw/reload), smoke tests, and auto-rollback:
 

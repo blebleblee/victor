@@ -21,8 +21,7 @@ from victor.config import (
     is_secret_or_artifact_path,
 )
 from victor.parsers.bind import (
-    _join_zone_logical_lines,
-    _tokenize_rr_line,
+    extract_zone_includes,
     parse_named_conf,
     resolve_bind_zone_path,
     resolve_zone_include_candidates,
@@ -114,10 +113,14 @@ def _detect_bom_encoding(data: bytes) -> str | None:
 
 
 def _redact_inline_secrets(
-    remote_path: str, data: bytes, *, force_redact: bool = False
+    remote_path: str,
+    data: bytes,
+    *,
+    force_redact: bool = False,
+    skip_zone_file: bool = False,
 ) -> tuple[bytes, int]:
     """Scrub inline `secret "...";` values from pulled non-zone text files preserving encoding."""
-    if not force_redact and remote_path.endswith(".zone"):
+    if not force_redact and (skip_zone_file or remote_path.endswith(".zone")):
         return data, 0
 
     bom_enc = _detect_bom_encoding(data)
@@ -257,24 +260,21 @@ def _pull_single_server(
         named_directory: str | None = None
 
         def _queue_zone_includes(zone_text: str, zone_path: str) -> None:
-            for line in _join_zone_logical_lines(zone_text):
-                tokens = _tokenize_rr_line(line)
-                if len(tokens) >= 2 and tokens[0].upper() == "$INCLUDE":
-                    inc_raw = tokens[1].strip('"')
-                    candidates = resolve_zone_include_candidates(
-                        inc_raw,
-                        directory=named_directory,
-                        source_path=zone_path,
-                    )
-                    chosen = candidates[0]
-                    for cand in candidates:
-                        if cand in seen or transport.file_exists(cand):
-                            chosen = cand
-                            break
-                    zone_files.setdefault(chosen, zone_files.get(zone_path, ""))
-                    if chosen not in seen and not _should_skip_remote_file(chosen):
-                        seen.add(chosen)
-                        pending.append(chosen)
+            for inc_raw in extract_zone_includes(zone_text):
+                candidates = resolve_zone_include_candidates(
+                    inc_raw,
+                    directory=named_directory,
+                    source_path=zone_path,
+                )
+                chosen = candidates[0]
+                for cand in candidates:
+                    if cand in seen or transport.file_exists(cand):
+                        chosen = cand
+                        break
+                zone_files.setdefault(chosen, zone_files.get(zone_path, ""))
+                if chosen not in seen and not _should_skip_remote_file(chosen):
+                    seen.add(chosen)
+                    pending.append(chosen)
 
         while pending:
             remote_path = pending.popleft()
@@ -335,6 +335,7 @@ def _pull_single_server(
                 remote_path,
                 data,
                 force_redact=(is_dhcp or is_bind_conf),
+                skip_zone_file=(remote_path in zone_files),
             )
             if secret_count > 0:
                 snapshot.warnings.append(

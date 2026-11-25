@@ -754,7 +754,9 @@ def test_pull_follows_nested_zone_file_includes(tmp_path: Path) -> None:
                     b"  IN NS ns1\n"
                     b'$INCLUDE "/etc/bind/records.inc"\n'
                 ),
-                "/etc/bind/records.inc": (b'svc IN A 192.168.0.60\n$INCLUDE "nested.inc"\n'),
+                "/etc/bind/records.inc": (
+                    b'svc IN A 192.168.0.60\nnote IN TXT "secret foo;"\n$INCLUDE "nested.inc"\n'
+                ),
                 "/etc/bind/nested.inc": b'leaf IN TXT "pulled"\n',
             },
             dirs={
@@ -769,5 +771,7 @@ def test_pull_follows_nested_zone_file_includes(tmp_path: Path) -> None:
     )
     manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
     snap_dir = tmp_path / "snapshots" / manifest.snapshot_id / "primary" / "files"
-    assert (snap_dir / "etc" / "bind" / "records.inc").is_file()
+    records_inc = snap_dir / "etc" / "bind" / "records.inc"
+    assert records_inc.is_file()
+    assert 'note IN TXT "secret foo;"' in records_inc.read_text(encoding="utf-8")
     assert (snap_dir / "etc" / "bind" / "nested.inc").is_file()

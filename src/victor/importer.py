@@ -11,7 +11,7 @@ from typing import Literal
 
 from victor.allocator import find_room_for_ip
 from victor.audit import resolve_snapshot_id
-from victor.config import VictorConfig
+from victor.config import VictorConfig, is_secret_key_path
 from victor.inventory import (
     HOSTNAME_RE,
     DhcpServiceSettings,
@@ -614,11 +614,26 @@ def import_snapshot_to_inventory(
             zone_settings[z_name] = rev_settings
 
     if missing_zone_includes and not allow_missing_includes:
-        details = "; ".join(f"{z} -> {inc}" for z, inc in missing_zone_includes)
-        raise ValueError(
-            f"Snapshot is missing zone $INCLUDE file(s): {details}. "
-            "Re-run `victor pull` or pass --allow-missing-includes to import anyway."
-        )
+        key_missing = [(z, inc) for z, inc in missing_zone_includes if is_secret_key_path(inc)]
+        other_missing = [
+            (z, inc) for z, inc in missing_zone_includes if not is_secret_key_path(inc)
+        ]
+        err_parts: list[str] = []
+        if key_missing:
+            key_details = "; ".join(f"{z} -> {inc}" for z, inc in key_missing)
+            err_parts.append(
+                f"Snapshot skips legacy/secret key zone $INCLUDE file(s): {key_details}. "
+                "`victor pull` keeps key files off Git (`legacy_dnskey` in `victor audit`); "
+                "migrate the zone to `dnssec-policy` (and remove the legacy $INCLUDE), or pass "
+                "--allow-missing-includes to import anyway."
+            )
+        if other_missing:
+            other_details = "; ".join(f"{z} -> {inc}" for z, inc in other_missing)
+            err_parts.append(
+                f"Snapshot is missing zone $INCLUDE file(s): {other_details}. "
+                "Re-run `victor pull` or pass --allow-missing-includes to import anyway."
+            )
+        raise ValueError(" ".join(err_parts))
 
     dnssec_policies_inv = (
         {

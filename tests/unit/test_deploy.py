@@ -1162,11 +1162,12 @@ def test_deploy_pruning_ctrl_c_and_posix_sh_key_backup_loop(tmp_path: Path) -> N
 
 def test_deploy_preserves_live_ddns_records_from_zone_include(tmp_path: Path) -> None:
     _build_sample(tmp_path)
+    live_named = b'options { directory "/srv/named-custom"; };\n'
     live_zone = (
         b"$ORIGIN home.arpa.\n$TTL 1D\n"
         b"@ IN SOA ns1.home.arpa. hostmaster.home.arpa. ( 2026112495 3H 15M 1W 1D )\n"
         b"  IN NS ns1.home.arpa.\n"
-        b'$INCLUDE "master/ddns-extra.inc"\n'
+        b'$INCLUDE "ddns-extra.inc"\n'
     )
     live_inc = b"guest-dyn IN A 192.168.1.155\n          IN DHCID ( AABBDD )\n"
     transports: dict[str, FakeDeployTransport] = {}
@@ -1174,8 +1175,9 @@ def test_deploy_preserves_live_ddns_records_from_zone_include(tmp_path: Path) ->
     def factory(srv: ServerConfig) -> RemoteTransport:
         files: dict[str, bytes] = {}
         if srv.role == "primary":
+            files["/etc/named.conf"] = live_named
             files["/var/lib/named/master/home.arpa.zone"] = live_zone
-            files["/var/lib/named/master/ddns-extra.inc"] = live_inc
+            files["/srv/named-custom/ddns-extra.inc"] = live_inc
         tr = FakeDeployTransport(srv, files=files)
         transports[srv.role] = tr
         return tr

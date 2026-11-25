@@ -288,6 +288,33 @@ def _make_remote_file_loader(transport: RemoteTransport) -> FileLoader:
     return _load
 
 
+def _resolve_live_named_directory(
+    *,
+    srv_name: str,
+    srv_cfg: ServerConfig,
+    transport: RemoteTransport,
+    remote_loader: FileLoader,
+    preview_live_files: dict[tuple[str, str], bytes],
+) -> str:
+    """Return `options.directory` from live `named.conf`, falling back to `paths.named_data_dir`."""
+    cached = preview_live_files.get((srv_name, srv_cfg.paths.named_conf))
+    named_text: str | None = None
+    if cached is not None:
+        named_text = cached.decode("utf-8", errors="replace")
+    elif transport.file_exists(srv_cfg.paths.named_conf):
+        named_text = transport.read_bytes(srv_cfg.paths.named_conf).decode(
+            "utf-8", errors="replace"
+        )
+    if named_text is None:
+        return srv_cfg.paths.named_data_dir
+    parsed = parse_named_conf(
+        named_text,
+        source_path=srv_cfg.paths.named_conf,
+        file_loader=remote_loader,
+    )
+    return parsed.directory or srv_cfg.paths.named_data_dir
+
+
 def _bump_zone_soa_serial(
     zone_text: str,
     *,
@@ -827,6 +854,7 @@ def _preview_server_targets(
     """Connect read-only, resolve live serial/DDNS updates, and append unified diffs."""
     srv_files: list[tuple[str, bytes]] = []
     remote_loader = _make_remote_file_loader(transport)
+    live_named_dir: str | None = None
     for remote_path, content_bytes in target_files:
         existing: bytes | None = None
         if transport.file_exists(remote_path):
@@ -836,6 +864,15 @@ def _preview_server_targets(
         if srv_cfg.role == "primary" and existing is not None and remote_path.endswith(".zone"):
             zone_origin = _zone_origin_from_path(remote_path)
             live_text = existing.decode("utf-8", errors="replace")
+            if live_named_dir is None and "$include" in live_text.lower():
+                live_named_dir = _resolve_live_named_directory(
+                    srv_name=srv_name,
+                    srv_cfg=srv_cfg,
+                    transport=transport,
+                    remote_loader=remote_loader,
+                    preview_live_files=preview_live_files,
+                )
+            eff_dir = live_named_dir or srv_cfg.paths.named_data_dir
             if zone_origin in ddns_zones:
                 spliced, added_cnt, new_serial = _splice_live_ddns_and_serial(
                     generated_text=content_bytes.decode("utf-8"),
@@ -843,7 +880,7 @@ def _preview_server_targets(
                     zone_name=zone_origin,
                     managed_hostnames=managed_hostnames,
                     live_source_path=remote_path,
-                    directory=srv_cfg.paths.named_data_dir,
+                    directory=eff_dir,
                     live_file_loader=remote_loader,
                 )
                 content_bytes = spliced.encode("utf-8")
@@ -864,7 +901,7 @@ def _preview_server_targets(
                     live_text=live_text,
                     zone_name=zone_origin,
                     live_source_path=remote_path,
-                    directory=srv_cfg.paths.named_data_dir,
+                    directory=eff_dir,
                     live_file_loader=remote_loader,
                 )
                 content_bytes = bumped_text.encode("utf-8") if changed_live else existing
@@ -920,6 +957,7 @@ def _freeze_and_refresh_primary(
     updated_diffs: list[FileDiff] = []
     raw_target_map = dict(raw_targets)
     remote_loader = _make_remote_file_loader(transport)
+    live_named_dir: str | None = None
     for remote_path, content_bytes in current_payloads:
         if remote_path.endswith(".zone") and transport.file_exists(remote_path):
             zone_origin = _zone_origin_from_path(remote_path)
@@ -927,13 +965,22 @@ def _freeze_and_refresh_primary(
                 live_bytes = transport.read_bytes(remote_path)
                 if live_bytes != preview_live_files.get((srv_name, remote_path)):
                     base_bytes = raw_target_map.get(remote_path, content_bytes)
+                    live_text = live_bytes.decode("utf-8", errors="replace")
+                    if live_named_dir is None and "$include" in live_text.lower():
+                        live_named_dir = _resolve_live_named_directory(
+                            srv_name=srv_name,
+                            srv_cfg=srv_cfg,
+                            transport=transport,
+                            remote_loader=remote_loader,
+                            preview_live_files=preview_live_files,
+                        )
                     spliced, added_cnt, new_serial = _splice_live_ddns_and_serial(
                         generated_text=base_bytes.decode("utf-8"),
-                        live_frozen_text=live_bytes.decode("utf-8", errors="replace"),
+                        live_frozen_text=live_text,
                         zone_name=zone_origin,
                         managed_hostnames=managed_hostnames,
                         live_source_path=remote_path,
-                        directory=srv_cfg.paths.named_data_dir,
+                        directory=live_named_dir or srv_cfg.paths.named_data_dir,
                         live_file_loader=remote_loader,
                     )
                     new_content = spliced.encode("utf-8")

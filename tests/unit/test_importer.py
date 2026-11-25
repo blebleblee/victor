@@ -570,3 +570,18 @@ $INCLUDE "master/missing.inc"
         r for r in inv.network.zones["main"].extra_records if r.owner == "short.home.arpa."
     )
     assert short_rec.ttl == "60"
+
+    # Legacy K*.key $INCLUDE gives migration guidance rather than telling user to re-run pull.
+    (files / "var" / "lib" / "named" / "master" / "home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1 hostmaster ( 2026112501 3H 15M 1W 1D )
+  IN NS ns1
+$INCLUDE "Khome.arpa.+013+12345.key"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as exc_info:
+        import_snapshot_to_inventory(cfg, base_dir=tmp_path, force=True)
+    err_msg = str(exc_info.value)
+    assert "legacy_dnskey" in err_msg and "dnssec-policy" in err_msg
+    assert "Re-run `victor pull`" not in err_msg

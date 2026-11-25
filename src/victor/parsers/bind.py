@@ -635,6 +635,16 @@ def _qualify_owner(owner: str, origin: str) -> str:
     return f"{owner}.{clean_origin}" if clean_origin else owner
 
 
+def extract_zone_includes(content: str) -> list[str]:
+    """Return `$INCLUDE` target paths referenced in BIND9 zone file content."""
+    targets: list[str] = []
+    for line in _join_zone_logical_lines(content):
+        tokens = _tokenize_rr_line(line)
+        if len(tokens) >= 2 and tokens[0].upper() == "$INCLUDE":
+            targets.append(tokens[1].strip('"'))
+    return targets
+
+
 def resolve_zone_include_candidates(
     inc_raw: str,
     *,
