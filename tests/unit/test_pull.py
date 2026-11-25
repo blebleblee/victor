@@ -738,3 +738,36 @@ def test_redact_preserves_utf16_and_non_utf8_bytes(tmp_path: Path) -> None:
     assert b"\xe9\xfc" in saved_l1
     assert b"LATIN1_SECRET" not in saved_l1
     assert b"<REDACTED_BY_VICTOR>" in saved_l1
+
+
+def test_pull_follows_nested_zone_file_includes(tmp_path: Path) -> None:
+    def factory(_server: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files={
+                "/etc/named.conf": (
+                    b'options { directory "/var/lib/named"; };\n'
+                    b'zone "home.arpa" { type master; file "master/home.arpa.zone"; };\n'
+                ),
+                "/var/lib/named/master/home.arpa.zone": (
+                    b"$TTL 1D\n"
+                    b"@ IN SOA ns1 admin ( 2026112501 3H 15M 1W 1D )\n"
+                    b"  IN NS ns1\n"
+                    b'$INCLUDE "/etc/bind/records.inc"\n'
+                ),
+                "/etc/bind/records.inc": (b'svc IN A 192.168.0.60\n$INCLUDE "nested.inc"\n'),
+                "/etc/bind/nested.inc": b'leaf IN TXT "pulled"\n',
+            },
+            dirs={
+                "/etc/named.d": [],
+                "/var/lib/named": ["/var/lib/named/master/home.arpa.zone"],
+            },
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    snap_dir = tmp_path / "snapshots" / manifest.snapshot_id / "primary" / "files"
+    assert (snap_dir / "etc" / "bind" / "records.inc").is_file()
+    assert (snap_dir / "etc" / "bind" / "nested.inc").is_file()

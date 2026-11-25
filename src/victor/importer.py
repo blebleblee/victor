@@ -156,6 +156,7 @@ def import_snapshot_to_inventory(
     snapshot_id: str | None = None,
     force: bool = False,
     merge: bool = False,
+    allow_missing_includes: bool = False,
 ) -> ImportResult:
     """Parse the pulled primary snapshot into schema-validated `inventory/*.yaml`."""
     inv_dir = inventory_dir_path(config, base_dir)
@@ -220,6 +221,7 @@ def import_snapshot_to_inventory(
 
     zone_decls: dict[ZoneKind, BindZoneConfig | None] = {}
     zone_files: dict[ZoneKind, BindZoneFile | None] = {}
+    missing_zone_includes: list[tuple[str, str]] = []
     for zone_key, domain in zone_pairs:
         z_cfg = named_cfg.zones.get(domain.lower().rstrip(".")) if named_cfg is not None else None
         zone_decls[zone_key] = z_cfg
@@ -238,6 +240,8 @@ def import_snapshot_to_inventory(
                     file_loader=loader,
                 )
                 zone_files[zone_key] = parsed_zf
+                for inc_path in parsed_zf.missing_includes:
+                    missing_zone_includes.append((domain, inc_path))
                 for warn in parsed_zf.warnings:
                     result.warnings.append(f"[{domain}] {warn}")
             else:
@@ -574,6 +578,8 @@ def import_snapshot_to_inventory(
                 directory=named_cfg.directory,
                 file_loader=loader,
             )
+            for inc_path in rev_zf.missing_includes:
+                missing_zone_includes.append((z_name, inc_path))
             for warn in rev_zf.warnings:
                 result.warnings.append(f"[{z_name}] {warn}")
             rev_dhcid = {r.fqdn for r in rev_zf.records if r.rtype == "DHCID"}
@@ -606,6 +612,13 @@ def import_snapshot_to_inventory(
                 )
                 result.extra_records += 1
             zone_settings[z_name] = rev_settings
+
+    if missing_zone_includes and not allow_missing_includes:
+        details = "; ".join(f"{z} -> {inc}" for z, inc in missing_zone_includes)
+        raise ValueError(
+            f"Snapshot is missing zone $INCLUDE file(s): {details}. "
+            "Re-run `victor pull` or pass --allow-missing-includes to import anyway."
+        )
 
     dnssec_policies_inv = (
         {

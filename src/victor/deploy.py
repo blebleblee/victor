@@ -24,7 +24,7 @@ from victor.build import (
 )
 from victor.config import ServerConfig, VictorConfig
 from victor.inventory import Inventory, inventory_dir_path, inventory_exists, load_inventory
-from victor.parsers.bind import parse_named_conf, parse_zone_file
+from victor.parsers.bind import FileLoader, parse_named_conf, parse_zone_file
 from victor.transport import CommandResult, ParamikoTransport, RemoteTransport
 
 TransportFactory = Callable[[ServerConfig], RemoteTransport]
@@ -277,9 +277,34 @@ def _find_soa_serial_span(zone_text: str) -> tuple[int, int] | None:
     return None
 
 
-def _bump_zone_soa_serial(zone_text: str, *, origin: str, min_serial: int) -> str:
+def _make_remote_file_loader(transport: RemoteTransport) -> FileLoader:
+    """Create a read-only FileLoader resolving paths via the live SSH transport."""
+
+    def _load(remote_path: str) -> str | None:
+        if not transport.file_exists(remote_path):
+            return None
+        return transport.read_bytes(remote_path).decode("utf-8", errors="replace")
+
+    return _load
+
+
+def _bump_zone_soa_serial(
+    zone_text: str,
+    *,
+    origin: str,
+    min_serial: int,
+    source_path: str | None = None,
+    directory: str | None = None,
+    file_loader: FileLoader | None = None,
+) -> str:
     """Bump the SOA record's serial token (never header comments) to at least `min_serial`."""
-    parsed = parse_zone_file(zone_text, origin=origin)
+    parsed = parse_zone_file(
+        zone_text,
+        origin=origin,
+        source_path=source_path,
+        directory=directory,
+        file_loader=file_loader,
+    )
     if parsed.soa is None or parsed.soa.serial >= min_serial:
         return zone_text
     span = _find_soa_serial_span(zone_text)
@@ -294,10 +319,19 @@ def _zone_content_differs_from_live(
     live_text: str,
     *,
     zone_name: str,
+    live_source_path: str | None = None,
+    directory: str | None = None,
+    live_file_loader: FileLoader | None = None,
 ) -> bool:
     """Return True if zone SOA fields (excluding serial) or resource records differ."""
     gen_parsed = parse_zone_file(generated_text, origin=zone_name)
-    live_parsed = parse_zone_file(live_text, origin=zone_name)
+    live_parsed = parse_zone_file(
+        live_text,
+        origin=zone_name,
+        source_path=live_source_path,
+        directory=directory,
+        file_loader=live_file_loader,
+    )
     if gen_parsed.soa is None or live_parsed.soa is None:
         return generated_text != live_text
     gen_soa = (
@@ -330,14 +364,30 @@ def _ensure_live_zone_serial(
     generated_text: str,
     live_text: str,
     zone_name: str,
+    live_source_path: str | None = None,
+    directory: str | None = None,
+    live_file_loader: FileLoader | None = None,
 ) -> tuple[str, int, bool]:
     """Ensure a modified non-DDNS primary zone's serial exceeds the live serial."""
     gen_parsed = parse_zone_file(generated_text, origin=zone_name)
-    live_parsed = parse_zone_file(live_text, origin=zone_name)
+    live_parsed = parse_zone_file(
+        live_text,
+        origin=zone_name,
+        source_path=live_source_path,
+        directory=directory,
+        file_loader=live_file_loader,
+    )
     gen_serial = gen_parsed.soa.serial if gen_parsed.soa else 1
     live_serial = live_parsed.soa.serial if live_parsed.soa else 0
 
-    if not _zone_content_differs_from_live(generated_text, live_text, zone_name=zone_name):
+    if not _zone_content_differs_from_live(
+        generated_text,
+        live_text,
+        zone_name=zone_name,
+        live_source_path=live_source_path,
+        directory=directory,
+        live_file_loader=live_file_loader,
+    ):
         # Preserve live serial & avoid spurious reloads if only comment/serial differs.
         if live_serial >= gen_serial:
             return live_text, live_serial, False
@@ -354,10 +404,19 @@ def _splice_live_ddns_and_serial(
     live_frozen_text: str,
     zone_name: str,
     managed_hostnames: set[str],
+    live_source_path: str | None = None,
+    directory: str | None = None,
+    live_file_loader: FileLoader | None = None,
 ) -> tuple[str, int, int]:
     """Ensure generated zone preserves live frozen DHCID records and bumps SOA serial."""
     gen_parsed = parse_zone_file(generated_text, origin=zone_name)
-    live_parsed = parse_zone_file(live_frozen_text, origin=zone_name)
+    live_parsed = parse_zone_file(
+        live_frozen_text,
+        origin=zone_name,
+        source_path=live_source_path,
+        directory=directory,
+        file_loader=live_file_loader,
+    )
     gen_serial = gen_parsed.soa.serial if gen_parsed.soa else 1
     live_serial = live_parsed.soa.serial if live_parsed.soa else 0
 
@@ -369,6 +428,9 @@ def _splice_live_ddns_and_serial(
         live_frozen_text,
         origin=zone_name,
         managed_hostnames=managed_hostnames,
+        source_path=live_source_path,
+        directory=directory,
+        file_loader=live_file_loader,
     )
     extra_lines = [
         f"{rec.owner:<24} {(rec.ttl + ' ') if rec.ttl else ''}IN {rec.rtype:<5} {rec.rdata}"
@@ -764,6 +826,7 @@ def _preview_server_targets(
 ) -> list[tuple[str, bytes]]:
     """Connect read-only, resolve live serial/DDNS updates, and append unified diffs."""
     srv_files: list[tuple[str, bytes]] = []
+    remote_loader = _make_remote_file_loader(transport)
     for remote_path, content_bytes in target_files:
         existing: bytes | None = None
         if transport.file_exists(remote_path):
@@ -779,6 +842,9 @@ def _preview_server_targets(
                     live_frozen_text=live_text,
                     zone_name=zone_origin,
                     managed_hostnames=managed_hostnames,
+                    live_source_path=remote_path,
+                    directory=srv_cfg.paths.named_data_dir,
+                    live_file_loader=remote_loader,
                 )
                 content_bytes = spliced.encode("utf-8")
                 deployed_serials[zone_origin] = new_serial
@@ -797,6 +863,9 @@ def _preview_server_targets(
                     generated_text=content_bytes.decode("utf-8"),
                     live_text=live_text,
                     zone_name=zone_origin,
+                    live_source_path=remote_path,
+                    directory=srv_cfg.paths.named_data_dir,
+                    live_file_loader=remote_loader,
                 )
                 content_bytes = bumped_text.encode("utf-8") if changed_live else existing
                 deployed_serials[zone_origin] = new_serial
@@ -850,6 +919,7 @@ def _freeze_and_refresh_primary(
     refreshed_payloads: list[tuple[str, bytes]] = []
     updated_diffs: list[FileDiff] = []
     raw_target_map = dict(raw_targets)
+    remote_loader = _make_remote_file_loader(transport)
     for remote_path, content_bytes in current_payloads:
         if remote_path.endswith(".zone") and transport.file_exists(remote_path):
             zone_origin = _zone_origin_from_path(remote_path)
@@ -862,6 +932,9 @@ def _freeze_and_refresh_primary(
                         live_frozen_text=live_bytes.decode("utf-8", errors="replace"),
                         zone_name=zone_origin,
                         managed_hostnames=managed_hostnames,
+                        live_source_path=remote_path,
+                        directory=srv_cfg.paths.named_data_dir,
+                        live_file_loader=remote_loader,
                     )
                     new_content = spliced.encode("utf-8")
                     deployed_serials[zone_origin] = new_serial

@@ -440,11 +440,13 @@ def test_audit_dnssec_and_extra_hypervisor_zones(tmp_path: Path) -> None:
         zone "vmhost.home.arpa" IN {
             type master;
             file "master/vmhost.home.arpa.zone";
+            allow-update { none; };
             dnssec-policy "default";
         };
         zone "lab.home.arpa" IN {
             type master;
             file "master/lab.home.arpa.zone";
+            allow-update { none; };
             dnssec-policy "none";
         };
         """,
@@ -467,6 +469,7 @@ def test_audit_dnssec_and_extra_hypervisor_zones(tmp_path: Path) -> None:
     assert "bind.zone.home.arpa.inline_signing" not in bad_by_id
     assert bad_by_id["bind.zone.vmhost.home.arpa.dnssec_policy"].severity == "pass"
     assert bad_by_id["bind.zone.vmhost.home.arpa.inline_signing"].severity == "warn"
+    assert bad_by_id["bind.zone.lab.home.arpa.ddns"].severity == "warn"
     assert bad_by_id["bind.zone.lab.home.arpa.dnssec_policy"].severity == "pass"
     assert "bind.zone.lab.home.arpa.inline_signing" not in bad_by_id
     assert bad_by_id["bind.zonefile.home.arpa.warnings"].severity == "warn"

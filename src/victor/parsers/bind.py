@@ -96,6 +96,8 @@ class BindZoneFile(BaseModel):
     default_ttl: str | None = None
     soa: BindSoaRecord | None = None
     records: list[BindZoneRecord] = Field(default_factory=list)
+    included_files: list[str] = Field(default_factory=list)
+    missing_includes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -633,6 +635,27 @@ def _qualify_owner(owner: str, origin: str) -> str:
     return f"{owner}.{clean_origin}" if clean_origin else owner
 
 
+def resolve_zone_include_candidates(
+    inc_raw: str,
+    *,
+    directory: str | None = None,
+    source_path: str | None = None,
+) -> list[str]:
+    """Return candidate paths for a zone `$INCLUDE` target in BIND lookup order."""
+    if inc_raw.startswith("/"):
+        return [resolve_bind_zone_path(inc_raw, "/")]
+    candidates: list[str] = []
+    if directory:
+        candidates.append(resolve_bind_zone_path(inc_raw, directory))
+    if source_path:
+        rel_candidate = resolve_bind_zone_path(inc_raw, posixpath.dirname(source_path))
+        if rel_candidate not in candidates:
+            candidates.append(rel_candidate)
+    if not candidates:
+        candidates.append(resolve_bind_zone_path(inc_raw, "/"))
+    return candidates
+
+
 def parse_zone_file(
     content: str,
     *,
@@ -645,13 +668,21 @@ def parse_zone_file(
     root_origin = origin.rstrip(".") + "." if origin != "." else "."
     zone_file = BindZoneFile(origin=root_origin.rstrip(".") or ".")
     classes = {"IN", "CH", "HS"}
-    visited_includes: set[str] = (
+    include_stack: set[str] = (
         {posixpath.normpath(source_path)} if source_path is not None else set()
     )
 
-    def _parse_zone_content(text: str, initial_origin: str, cur_source: str | None) -> None:
+    def _parse_zone_content(
+        text: str,
+        initial_origin: str,
+        cur_source: str | None,
+        *,
+        is_root: bool,
+        inherited_ttl: str | None = None,
+    ) -> None:
         current_origin = initial_origin
         last_owner = "@"
+        local_ttl = inherited_ttl
 
         for line in _join_zone_logical_lines(text):
             stripped = line.lstrip()
@@ -667,33 +698,26 @@ def parse_zone_file(
                 current_origin = _qualify_origin(tokens[1], current_origin)
                 continue
             if head == "$TTL" and len(tokens) >= 2:
-                zone_file.default_ttl = tokens[1]
+                local_ttl = tokens[1]
+                if is_root and zone_file.default_ttl is None:
+                    zone_file.default_ttl = tokens[1]
                 continue
             if head == "$INCLUDE" and len(tokens) >= 2:
                 inc_raw = tokens[1].strip('"')
-                candidates: list[str] = []
-                if inc_raw.startswith("/"):
-                    candidates.append(resolve_bind_zone_path(inc_raw, "/"))
-                else:
-                    if directory:
-                        candidates.append(resolve_bind_zone_path(inc_raw, directory))
-                    if cur_source:
-                        rel_candidate = resolve_bind_zone_path(
-                            inc_raw, posixpath.dirname(cur_source)
-                        )
-                        if rel_candidate not in candidates:
-                            candidates.append(rel_candidate)
-                    if not candidates:
-                        candidates.append(resolve_bind_zone_path(inc_raw, "/"))
+                candidates = resolve_zone_include_candidates(
+                    inc_raw, directory=directory, source_path=cur_source
+                )
                 inc_path = candidates[0]
                 inc_origin = (
                     _qualify_origin(tokens[2], current_origin)
                     if len(tokens) >= 3
                     else current_origin
                 )
-                if any(cand in visited_includes for cand in candidates):
+                if any(cand in include_stack for cand in candidates):
                     zone_file.warnings.append(f"Recursive zone $INCLUDE cycle skipped: {inc_path}")
                 elif file_loader is None:
+                    if inc_path not in zone_file.missing_includes:
+                        zone_file.missing_includes.append(inc_path)
                     zone_file.warnings.append(
                         f"Zone $INCLUDE '{inc_raw}' ignored (no file loader available)."
                     )
@@ -705,10 +729,23 @@ def parse_zone_file(
                             inc_path = cand
                             break
                     if loaded is None:
+                        if inc_path not in zone_file.missing_includes:
+                            zone_file.missing_includes.append(inc_path)
                         zone_file.warnings.append(f"Missing zone $INCLUDE file: {inc_path}")
                     else:
-                        visited_includes.add(inc_path)
-                        _parse_zone_content(loaded, inc_origin, inc_path)
+                        if inc_path not in zone_file.included_files:
+                            zone_file.included_files.append(inc_path)
+                        include_stack.add(inc_path)
+                        try:
+                            _parse_zone_content(
+                                loaded,
+                                inc_origin,
+                                inc_path,
+                                is_root=False,
+                                inherited_ttl=local_ttl,
+                            )
+                        finally:
+                            include_stack.discard(inc_path)
                 continue
             if head.startswith("$"):
                 src_label = cur_source or zone_file.origin
@@ -742,6 +779,9 @@ def parse_zone_file(
             if idx >= len(tokens):
                 zone_file.warnings.append(f"Unrecognized zone line: {line.strip()}")
                 continue
+
+            if ttl is None and local_ttl is not None and local_ttl != zone_file.default_ttl:
+                ttl = local_ttl
 
             rtype = tokens[idx].upper()
             rdata_tokens = tokens[idx + 1 :]
@@ -777,5 +817,5 @@ def parse_zone_file(
                 )
             )
 
-    _parse_zone_content(content, root_origin, source_path)
+    _parse_zone_content(content, root_origin, source_path, is_root=True)
     return zone_file

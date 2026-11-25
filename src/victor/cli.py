@@ -526,6 +526,13 @@ def import_cmd(
         bool,
         typer.Option("--merge", help="Preserve existing rooms/hosts and add new snapshot hosts."),
     ] = False,
+    allow_missing_includes: Annotated[
+        bool,
+        typer.Option(
+            "--allow-missing-includes",
+            help="Import even when a zone file references a $INCLUDE missing from the snapshot.",
+        ),
+    ] = False,
 ) -> None:
     """Bootstrap or merge `inventory/*.yaml` from a pulled snapshot."""
     cfg_path = config.resolve()
@@ -542,6 +549,7 @@ def import_cmd(
             snapshot_id=snapshot,
             force=force,
             merge=merge,
+            allow_missing_includes=allow_missing_includes,
         )
     except (FileNotFoundError, FileExistsError, ValueError) as exc:
         console.print(f"[red]Import error:[/red] {exc}")

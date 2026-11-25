@@ -41,6 +41,7 @@ from victor.inventory import (
 )
 from victor.parsers.bind import (
     BindZoneRecord,
+    FileLoader,
     make_snapshot_file_loader,
     parse_named_conf,
     parse_zone_file,
@@ -207,9 +208,18 @@ def extract_preserved_ddns_records(
     *,
     origin: str,
     managed_hostnames: set[str],
+    source_path: str | None = None,
+    directory: str | None = None,
+    file_loader: FileLoader | None = None,
 ) -> list[BindZoneRecord]:
     """Extract active DDNS (`DHCID`-backed) records not overridden by managed inventory."""
-    parsed = parse_zone_file(zone_text, origin=origin)
+    parsed = parse_zone_file(
+        zone_text,
+        origin=origin,
+        source_path=source_path,
+        directory=directory,
+        file_loader=file_loader,
+    )
     dhcid_fqdns = {rec.fqdn for rec in parsed.records if rec.rtype == "DHCID"}
     if not dhcid_fqdns:
         return []
@@ -229,6 +239,63 @@ def extract_preserved_ddns_records(
     return preserved
 
 
+@dataclass(frozen=True)
+class _SnapshotZoneBundle:
+    snapshot_id: str | None
+    texts: dict[str, str]
+    paths: dict[str, str]
+    directory: str | None = None
+    loader: FileLoader | None = None
+
+
+def _load_snapshot_zone_bundle(
+    config: VictorConfig,
+    *,
+    base_dir: Path,
+    snapshot_id: str | None,
+) -> _SnapshotZoneBundle:
+    """Load primary zone texts and snapshot file loader from LATEST or explicit snapshot."""
+    snapshots_base = base_dir / config.workspace.snapshots_dir
+    if snapshot_id is None and not (snapshots_base / "LATEST").is_file():
+        return _SnapshotZoneBundle(snapshot_id=None, texts={}, paths={})
+    resolved = resolve_snapshot_id(base_dir, config, snapshot_id)
+    primaries = [name for name, cfg in config.servers.items() if cfg.role == "primary"]
+    if not primaries:
+        return _SnapshotZoneBundle(snapshot_id=resolved, texts={}, paths={})
+    pri_name = primaries[0]
+    pri_cfg = config.servers[pri_name]
+    files_root = snapshots_base / resolved / pri_name / "files"
+    if not files_root.is_dir():
+        return _SnapshotZoneBundle(snapshot_id=resolved, texts={}, paths={})
+
+    loader = make_snapshot_file_loader(files_root)
+    named_txt = loader(pri_cfg.paths.named_conf)
+    if named_txt is None:
+        return _SnapshotZoneBundle(snapshot_id=resolved, texts={}, paths={}, loader=loader)
+    named_cfg = parse_named_conf(
+        named_txt,
+        source_path=pri_cfg.paths.named_conf,
+        file_loader=loader,
+    )
+    texts: dict[str, str] = {}
+    paths: dict[str, str] = {}
+    for z_name, z_cfg in named_cfg.zones.items():
+        if z_cfg.zone_type == "master" and z_cfg.file:
+            z_path = resolve_bind_zone_path(z_cfg.file, named_cfg.directory)
+            z_body = loader(z_path)
+            if z_body is not None:
+                clean = z_name.rstrip(".")
+                texts[clean] = z_body
+                paths[clean] = z_path
+    return _SnapshotZoneBundle(
+        snapshot_id=resolved,
+        texts=texts,
+        paths=paths,
+        directory=named_cfg.directory,
+        loader=loader,
+    )
+
+
 def _load_snapshot_zone_texts(
     config: VictorConfig,
     *,
@@ -236,36 +303,8 @@ def _load_snapshot_zone_texts(
     snapshot_id: str | None,
 ) -> tuple[str | None, dict[str, str]]:
     """Load primary zone texts from an explicit or LATEST snapshot if available."""
-    snapshots_base = base_dir / config.workspace.snapshots_dir
-    if snapshot_id is None and not (snapshots_base / "LATEST").is_file():
-        return None, {}
-    resolved = resolve_snapshot_id(base_dir, config, snapshot_id)
-    primaries = [name for name, cfg in config.servers.items() if cfg.role == "primary"]
-    if not primaries:
-        return resolved, {}
-    pri_name = primaries[0]
-    pri_cfg = config.servers[pri_name]
-    files_root = snapshots_base / resolved / pri_name / "files"
-    if not files_root.is_dir():
-        return resolved, {}
-
-    loader = make_snapshot_file_loader(files_root)
-    named_txt = loader(pri_cfg.paths.named_conf)
-    if named_txt is None:
-        return resolved, {}
-    named_cfg = parse_named_conf(
-        named_txt,
-        source_path=pri_cfg.paths.named_conf,
-        file_loader=loader,
-    )
-    texts: dict[str, str] = {}
-    for z_name, z_cfg in named_cfg.zones.items():
-        if z_cfg.zone_type == "master" and z_cfg.file:
-            z_path = resolve_bind_zone_path(z_cfg.file, named_cfg.directory)
-            z_body = loader(z_path)
-            if z_body is not None:
-                texts[z_name.rstrip(".")] = z_body
-    return resolved, texts
+    bundle = _load_snapshot_zone_bundle(config, base_dir=base_dir, snapshot_id=snapshot_id)
+    return bundle.snapshot_id, bundle.texts
 
 
 def _qualify_dns_target(name: str, origin: str) -> str:
@@ -442,7 +481,13 @@ def _self_audit_generated(
                                 )
                             )
                             continue
-                        parsed_z = parse_zone_file(z_txt, origin=z_name)
+                        parsed_z = parse_zone_file(
+                            z_txt,
+                            origin=z_name,
+                            source_path=z_path,
+                            directory=named_cfg.directory,
+                            file_loader=loader,
+                        )
                         ok = parsed_z.soa is not None and any(
                             r.rtype == "NS" for r in parsed_z.records
                         )
@@ -825,11 +870,13 @@ def build_configs(
         for sec_name, sec_cfg in secondaries
     ]
 
-    resolved_snap_id, snapshot_zones = (
-        _load_snapshot_zone_texts(config, base_dir=base_dir, snapshot_id=snapshot_id)
+    snap_bundle = (
+        _load_snapshot_zone_bundle(config, base_dir=base_dir, snapshot_id=snapshot_id)
         if preserve_ddns
-        else (None, {})
+        else _SnapshotZoneBundle(snapshot_id=None, texts={}, paths={})
     )
+    resolved_snap_id = snap_bundle.snapshot_id
+    snapshot_zones = snap_bundle.texts
 
     main_domain = inventory.network.main_domain.rstrip(".")
     lab_domain = inventory.network.lab_domain.rstrip(".")
@@ -915,8 +962,14 @@ def build_configs(
 
     # Calculate monotonically increasing serials across inventory & pulled zones.
     existing_serials: list[int] = [z.serial for z in inventory.network.zones.values()]
-    for z_txt in snapshot_zones.values():
-        parsed_snap = parse_zone_file(z_txt, origin=".")
+    for z_name, z_txt in snapshot_zones.items():
+        parsed_snap = parse_zone_file(
+            z_txt,
+            origin=".",
+            source_path=snap_bundle.paths.get(z_name),
+            directory=snap_bundle.directory,
+            file_loader=snap_bundle.loader,
+        )
         if parsed_snap.soa is not None:
             existing_serials.append(parsed_snap.soa.serial)
     highest_existing = max((s for s in existing_serials if s >= 0), default=0)
@@ -1050,6 +1103,9 @@ def build_configs(
                     snapshot_zones[domain],
                     origin=domain,
                     managed_hostnames=managed_names,
+                    source_path=snap_bundle.paths.get(domain),
+                    directory=snap_bundle.directory,
+                    file_loader=snap_bundle.loader,
                 )
 
             ns_glue = _compute_ns_a_records(
@@ -1111,6 +1167,9 @@ def build_configs(
                     snapshot_zones[rev_origin],
                     origin=rev_origin,
                     managed_hostnames=managed_octets,
+                    source_path=snap_bundle.paths.get(rev_origin),
+                    directory=snap_bundle.directory,
+                    file_loader=snap_bundle.loader,
                 )
 
             rev_settings = inventory.network.zones.get(rev_origin)

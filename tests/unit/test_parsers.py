@@ -318,9 +318,49 @@ after   IN A 192.168.0.99
     assert ("after", "A") in by_owner
     assert any("$GENERATE" in w for w in parsed.warnings)
 
-    # Without file_loader, $INCLUDE emits a warning instead of being ignored silently.
+    # Without file_loader, $INCLUDE emits a warning and records missing_includes.
     no_loader = parse_zone_file(root_zone, origin="home.arpa")
     assert any("$INCLUDE" in w for w in no_loader.warnings)
+    assert no_loader.missing_includes == ["/var/lib/named/master/extra.inc"]
+
+    # Repeated valid $INCLUDE with different origins expands all copies; true cycle warns.
+    multi_root = """
+$TTL 1D
+@ IN SOA ns1 admin ( 2026112501 3H 15M 1W 1D )
+  IN NS ns1
+$INCLUDE "a.inc" sub1
+$INCLUDE "a.inc" sub2
+after IN A 192.168.0.50
+"""
+    files = {
+        "/var/lib/named/a.inc": '$TTL 60\nx IN TXT "hi"\n',
+        "/var/lib/named/loop_a.inc": '$INCLUDE "loop_b.inc"\n',
+        "/var/lib/named/loop_b.inc": '$INCLUDE "loop_a.inc"\n',
+    }
+    multi_parsed = parse_zone_file(
+        multi_root,
+        origin="home.arpa",
+        source_path="/var/lib/named/master/home.arpa.zone",
+        directory="/var/lib/named",
+        file_loader=lambda p: files.get(p),
+    )
+    assert multi_parsed.default_ttl == "1D"
+    assert not any("cycle" in w.lower() for w in multi_parsed.warnings)
+    txt_by_fqdn = {r.fqdn: r for r in multi_parsed.records if r.rtype == "TXT"}
+    assert "x.sub1.home.arpa" in txt_by_fqdn
+    assert "x.sub2.home.arpa" in txt_by_fqdn
+    assert txt_by_fqdn["x.sub1.home.arpa"].ttl == "60"
+    after_rec = next(r for r in multi_parsed.records if r.owner == "after")
+    assert after_rec.ttl is None
+
+    cycle_parsed = parse_zone_file(
+        '$TTL 1D\n$INCLUDE "loop_a.inc"\n',
+        origin="home.arpa",
+        source_path="/var/lib/named/master/home.arpa.zone",
+        directory="/var/lib/named",
+        file_loader=lambda p: files.get(p),
+    )
+    assert any("cycle" in w.lower() for w in cycle_parsed.warnings)
     assert any("$GENERATE" in w for w in no_loader.warnings)
 
 

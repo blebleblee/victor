@@ -20,7 +20,13 @@ from victor.config import (
     is_secret_key_path,
     is_secret_or_artifact_path,
 )
-from victor.parsers.bind import parse_named_conf, resolve_bind_zone_path
+from victor.parsers.bind import (
+    _join_zone_logical_lines,
+    _tokenize_rr_line,
+    parse_named_conf,
+    resolve_bind_zone_path,
+    resolve_zone_include_candidates,
+)
 from victor.parsers.dhcpd import parse_dhcpd_conf
 from victor.transport import ParamikoTransport, RemoteTransport
 
@@ -246,7 +252,29 @@ def _pull_single_server(
         if server.paths.dhcpd_include:
             dhcp_files.add(server.paths.dhcpd_include)
         bind_conf_files: set[str] = {server.paths.named_conf}
+        zone_files: dict[str, str] = {}
+        pulled_texts: dict[str, str] = {}
         named_directory: str | None = None
+
+        def _queue_zone_includes(zone_text: str, zone_path: str) -> None:
+            for line in _join_zone_logical_lines(zone_text):
+                tokens = _tokenize_rr_line(line)
+                if len(tokens) >= 2 and tokens[0].upper() == "$INCLUDE":
+                    inc_raw = tokens[1].strip('"')
+                    candidates = resolve_zone_include_candidates(
+                        inc_raw,
+                        directory=named_directory,
+                        source_path=zone_path,
+                    )
+                    chosen = candidates[0]
+                    for cand in candidates:
+                        if cand in seen or transport.file_exists(cand):
+                            chosen = cand
+                            break
+                    zone_files.setdefault(chosen, zone_files.get(zone_path, ""))
+                    if chosen not in seen and not _should_skip_remote_file(chosen):
+                        seen.add(chosen)
+                        pending.append(chosen)
 
         while pending:
             remote_path = pending.popleft()
@@ -292,9 +320,16 @@ def _pull_single_server(
                 for z in seen_zones:
                     if z.file:
                         z_path = resolve_bind_zone_path(z.file, base_dir_for_zones)
+                        zone_files.setdefault(z_path, z.name)
+                        if z_path in pulled_texts:
+                            _queue_zone_includes(pulled_texts[z_path], z_path)
                         if z_path not in seen and not _should_skip_remote_file(z_path):
                             seen.add(z_path)
                             pending.append(z_path)
+            elif remote_path in zone_files:
+                _queue_zone_includes(decoded_text, remote_path)
+
+            pulled_texts[remote_path] = decoded_text
 
             data, secret_count = _redact_inline_secrets(
                 remote_path,

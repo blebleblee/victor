@@ -189,7 +189,10 @@ def _audit_primary_zone_acls_and_dnssec(
             )
         )
 
-    if zone_name in config.network.ddns_zones and not (zone.allow_update or zone.update_policy):
+    has_allow_update = any(entry.strip().lower() not in ("", "none") for entry in zone.allow_update)
+    is_dynamic = has_allow_update or bool(zone.update_policy)
+
+    if zone_name in config.network.ddns_zones and not is_dynamic:
         findings.append(
             AuditFinding(
                 check_id=f"bind.zone.{zone_name}.ddns",
@@ -231,7 +234,6 @@ def _audit_primary_zone_acls_and_dnssec(
                     ),
                 )
             )
-        is_dynamic = bool(zone.allow_update or zone.update_policy)
         if zone.dnssec_policy != "none" and not is_dynamic and not zone.inline_signing:
             findings.append(
                 AuditFinding(

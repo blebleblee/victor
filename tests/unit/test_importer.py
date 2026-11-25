@@ -523,3 +523,50 @@ host printer {
     assert "1h IN HTTPS" in built_main
     assert "printer-lab.lab.home.arpa." in built_lab
     assert "192.168.0.40" in built_lab
+
+
+def test_import_refuses_missing_zone_include_and_preserves_root_ttl(tmp_path: Path) -> None:
+    snap_id = "20261125T130000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "var" / "lib" / "named" / "master").mkdir(parents=True)
+
+    (files / "etc" / "named.conf").write_text(
+        """options { directory "/var/lib/named"; };
+zone "home.arpa" { type master; file "master/home.arpa.zone"; };
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "home.arpa.zone").write_text(
+        """$TTL 1D
+@ IN SOA ns1 hostmaster ( 2026112501 3H 15M 1W 1D )
+  IN NS ns1
+$INCLUDE "master/sub.inc"
+$INCLUDE "master/missing.inc"
+""",
+        encoding="utf-8",
+    )
+    (files / "var" / "lib" / "named" / "master" / "sub.inc").write_text(
+        '$TTL 60\nshort IN TXT "fast"\n',
+        encoding="utf-8",
+    )
+    (files / "etc" / "dhcpd.conf").write_text(
+        "subnet 192.168.0.0 netmask 255.255.254.0 {}\n",
+        encoding="utf-8",
+    )
+
+    cfg = _config()
+    with pytest.raises(ValueError, match="missing zone \\$INCLUDE"):
+        import_snapshot_to_inventory(cfg, base_dir=tmp_path)
+
+    res = import_snapshot_to_inventory(cfg, base_dir=tmp_path, allow_missing_includes=True)
+    assert any("missing.inc" in w for w in res.warnings)
+    inv = load_inventory(tmp_path / "inventory")
+    assert inv.network.zones["main"].ttl == "1D"
+    short_rec = next(
+        r for r in inv.network.zones["main"].extra_records if r.owner == "short.home.arpa."
+    )
+    assert short_rec.ttl == "60"
