@@ -510,7 +510,7 @@ def _run_smoke_checks(
     config: VictorConfig,
     smoke_zones: list[str],
     smoke_domain: str,
-    secondary_retry_delays: tuple[float, ...] = (0.5, 1.0, 2.0),
+    secondary_retry_delays: tuple[float, ...] = (0.5, 1.0, 2.0, 3.0, 4.0),
 ) -> list[SmokeCheckResult]:
     checks: list[SmokeCheckResult] = []
 
@@ -949,7 +949,7 @@ def _backup_stage_and_validate_server(
                 f"for f in {data_dir_q}/K*.private {data_dir_q}/K*.key "
                 f"{data_dir_q}/K*.state {data_dir_q}/dsset-* "
                 f"{inc_dir_q}/*.key /etc/rndc.key; do "
-                f'[ -e "$f" ] && (cp -p "$f" {bak_dir_q}/ || exit 1); done',
+                f'[ -e "$f" ] || continue; cp -p "$f" {bak_dir_q}/ || exit 1; done; true',
                 sudo=True,
             )
             if cp_res.returncode != 0:
@@ -1232,11 +1232,17 @@ def deploy_workspace(
 
         if report.succeeded:
             for srv_name in active_servers:
-                _prune_old_backups(
-                    transports[srv_name],
-                    keep=backup_retention,
-                    warnings=report.servers[srv_name].warnings,
-                )
+                try:
+                    _prune_old_backups(
+                        transports[srv_name],
+                        keep=backup_retention,
+                        warnings=report.servers[srv_name].warnings,
+                    )
+                except KeyboardInterrupt:
+                    report.servers[srv_name].warnings.append(
+                        "Backup pruning interrupted by user (deploy already succeeded)."
+                    )
+                    break
     finally:
         for srv_name, frozen in frozen_by_server.items():
             cleanup_tr = transports.get(srv_name)

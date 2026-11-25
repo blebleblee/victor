@@ -1097,3 +1097,64 @@ def test_deploy_pruning_failure_does_not_rollback_and_discovery_does_not_stale_m
     assert report.succeeded is True
     assert report.rolled_back is False
     assert any("List old deploy backups error" in w for w in report.servers["primary"].warnings)
+
+
+def test_deploy_pruning_ctrl_c_and_posix_sh_key_backup_loop(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+
+    class _CtrlCPruneTransport(FakeDeployTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            if command.startswith("ls -1 /var/backups/victor"):
+                raise KeyboardInterrupt()
+            return super().run(command, sudo=sudo)
+
+    transports: dict[str, FakeDeployTransport] = {}
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        tr = _CtrlCPruneTransport(
+            srv,
+            files={"/etc/named.conf": b"// old\n", "/etc/dhcpd.conf": b"# old\n"},
+        )
+        transports[srv.role] = tr
+        return tr
+
+    report = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        auto_approve=True,
+        transport_factory=factory,
+    )
+    assert report.succeeded is True
+    assert report.rolled_back is False
+    assert any(
+        "Backup pruning interrupted" in w for r in report.servers.values() for w in r.warnings
+    )
+
+    # Verify the exact generated key-backup shell loop under real POSIX /bin/sh:
+    # (1) Succeeds cleanly when trailing entries like /etc/rndc.key are missing.
+    data_dir = tmp_path / "named_data"
+    inc_dir = tmp_path / "named_inc"
+    bak_dir = tmp_path / "bak_keys"
+    data_dir.mkdir()
+    inc_dir.mkdir()
+    bak_dir.mkdir()
+    (data_dir / "Khome.arpa.+013+11111.private").write_text("PRIV", encoding="utf-8")
+    missing_rndc = tmp_path / "no-rndc.key"
+
+    cmd = (
+        f"for f in {shlex.quote(str(data_dir))}/K*.private {shlex.quote(str(inc_dir))}/*.key "
+        f"{shlex.quote(str(missing_rndc))}; do "
+        f'[ -e "$f" ] || continue; cp -p "$f" {shlex.quote(str(bak_dir))}/ || exit 1; done; true'
+    )
+    ok_res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=False)
+    assert ok_res.returncode == 0
+    assert (bak_dir / "Khome.arpa.+013+11111.private").read_text(encoding="utf-8") == "PRIV"
+
+    # (2) Exits non-zero cleanly if copying an existing key fails (e.g., unwritable dest dir).
+    bad_dest = tmp_path / "missing_dest"
+    fail_cmd = (
+        f"for f in {shlex.quote(str(data_dir))}/K*.private {shlex.quote(str(missing_rndc))}; do "
+        f'[ -e "$f" ] || continue; cp -p "$f" {shlex.quote(str(bad_dest))}/ || exit 1; done; true'
+    )
+    bad_res = subprocess.run(["sh", "-c", fail_cmd], capture_output=True, text=True, check=False)
+    assert bad_res.returncode != 0

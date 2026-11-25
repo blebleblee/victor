@@ -98,13 +98,8 @@ def _should_skip_remote_file(remote_path: str) -> bool:
 def _redact_inline_secrets(
     remote_path: str, data: bytes, *, force_redact: bool = False
 ) -> tuple[bytes, int]:
-    """Scrub inline `secret "...";` values from pulled text configs before Git storage."""
-    if not (
-        force_redact
-        or remote_path.endswith(".conf")
-        or "/named.d/" in remote_path
-        or "/dhcpd.d/" in remote_path
-    ):
+    """Scrub inline `secret "...";` values from pulled non-zone text files before Git storage."""
+    if not force_redact and (remote_path.endswith(".zone") or b"\x00" in data):
         return data, 0
     text = data.decode("utf-8", errors="replace")
     redacted, count = _INLINE_SECRET_RE.subn(r'\1"<REDACTED_BY_VICTOR>"\2', text)
@@ -275,7 +270,9 @@ def _pull_single_server(
                             pending.append(z_path)
 
             data, secret_count = _redact_inline_secrets(
-                remote_path, data, force_redact=(is_dhcp or is_bind_conf)
+                remote_path,
+                data,
+                force_redact=(is_dhcp or is_bind_conf),
             )
             if secret_count > 0:
                 snapshot.warnings.append(

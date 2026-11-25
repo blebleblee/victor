@@ -581,3 +581,44 @@ def test_pull_redacts_all_named_includes_and_uses_root_directory(tmp_path: Path)
         assert inc_path in by_remote
         assert leaked not in by_remote[inc_path]
         assert "<REDACTED_BY_VICTOR>" in by_remote[inc_path]
+
+
+def test_pull_redacts_secrets_regardless_of_include_queue_order(tmp_path: Path) -> None:
+    def factory(_server: ServerConfig) -> RemoteTransport:
+        return FakeTransport(
+            files={
+                "/etc/named.conf": (
+                    b'options { directory "/var/lib/named"; };\n'
+                    b'include "/etc/named.conf.include";\n'
+                ),
+                "/etc/named.conf.include": b'include "/var/lib/named/ddns.keys";\n',
+                "/var/lib/named/ddns.keys": b'key "ddns" { secret "QUEUE_ORDER_LEAK"; };\n',
+                "/var/lib/named/stray.keys": b'key "stray" { secret "STRAY_LEAK"; };\n',
+                "/var/lib/named/home.arpa.zone": b'$TTL 1D\ntxt IN TXT "keep"\n',
+            },
+            dirs={
+                "/etc/named.d": [],
+                "/var/lib/named": [
+                    "/var/lib/named/ddns.keys",
+                    "/var/lib/named/stray.keys",
+                    "/var/lib/named/home.arpa.zone",
+                ],
+            },
+            use_sudo=False,
+        )
+
+    cfg = VictorConfig.model_validate(
+        {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
+    )
+    manifest = pull_snapshots(cfg, base_dir=tmp_path, transport_factory=factory)
+    snap = manifest.servers["primary"]
+    by_remote = {
+        f.remote_path: (tmp_path / "snapshots" / manifest.snapshot_id / f.local_rel_path).read_text(
+            encoding="utf-8"
+        )
+        for f in snap.files
+    }
+    assert "QUEUE_ORDER_LEAK" not in by_remote["/var/lib/named/ddns.keys"]
+    assert "<REDACTED_BY_VICTOR>" in by_remote["/var/lib/named/ddns.keys"]
+    assert "STRAY_LEAK" not in by_remote["/var/lib/named/stray.keys"]
+    assert "<REDACTED_BY_VICTOR>" in by_remote["/var/lib/named/stray.keys"]
