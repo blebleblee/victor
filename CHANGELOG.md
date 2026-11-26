@@ -4,6 +4,21 @@ All notable changes to Victor are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-26
+
+### Added
+- **Full `named.conf` block & option preservation (`src/victor/parsers/bind.py`, `src/victor/inventory.py`, `src/victor/importer.py`, `src/victor/build.py`, `src/victor/templates/named.conf.j2`):**
+  - Parsed, imported into `inventory/network.yaml`, rendered on both primary & secondary, and validated top-level `acl`, `logging`, `controls`, and `statistics-channels` blocks along with `options` `allow-query` / `allow-recursion` and additional key includes (e.g. `/etc/rndc.key`), synthesizing dummy key files for referenced key names during local/Docker `named-checkconf`.
+- **BIND9 zone integrity audits (`src/victor/audit_bind.py`):**
+  - Added `bind.zonefile.<zone>.occluded_records` (`FAIL`) to flag non-delegation, non-glue records in a parent zone shadowed by an authoritative child zone hosted on the same server, and `bind.zonefile.<zone>.out_of_zone` (`WARN`) to flag out-of-zone records ignored by BIND.
+
+### Fixed
+- **DHCP global routers, `discover` gateway filtering & Rich MAC rendering (`src/victor/parsers/dhcpd.py`, `src/victor/importer.py`, `src/victor/discovery.py`, `src/victor/cli.py`, `src/victor/deploy.py`):**
+  - Parsed top-level global `option routers` statements outside `subnet { ... }` and fell back to them during `victor import` when a subnet has no per-subnet `option routers`.
+  - Skipped adding the configured `network.gateway` IP as a `new_pending` device in `victor discover` when no explicit gateway host entry exists.
+  - Disabled Rich emoji shortcode expansion on the shared CLI `Console(emoji=False)` so `:cd:` in MAC addresses is never rendered as `💿`.
+  - Clarified the `victor deploy` unvalidated-manifest error message to cover both `--no-validate` and missing local/Docker validators, and fixed stale `victor build` command-hint snippets in `docs/USER_GUIDE.md`.
+
 ## [0.2.0] - 2026-11-25
 
 ### Added

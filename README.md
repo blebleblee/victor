@@ -10,11 +10,11 @@ A DevOps-first CLI tool for managing a dual-server homelab running **BIND9 (`nam
 - **`victor init`**: Initialize a GitOps workspace (`victor.yaml`, `.gitignore`, `victor.example.yaml`, `snapshots/`, `inventory/`, `generated/`).
 - **`victor pull`**: Pull live `named` and `dhcpd` configs (following `named.conf`, `dhcpd.conf`, and zone `$INCLUDE` files), leases, and `ip neigh` tables cleanly (`rndc freeze/thaw` safe, key/DNSSEC `.key`/`.private`/`.state`/`.jbk`/`.signed` files skipped including legacy `K*.key` includes, inline secrets scrubbed on config files).
 - **`victor backup-keys`**: Back up DNSSEC keys (`K*.private`, `K*.key`, `K*.state`, `dsset-*`), TSIG keys, and `/etc/rndc.key` safely outside Git (`chmod 0700`/`0600`).
-- **`victor audit`**: Validate BIND9/AdGuard wiring, `dnssec-policy`/`inline-signing`, split-view collisions (`bind.views.duplicate_zones`), zone files/includes (`legacy_dnskey`), `extra_zones`, DHCP failover parity, reservation parity, inventory drift, and optional `--live` server checks (`dig DNSKEY`, private keys, SOA sync).
+- **`victor audit`**: Validate BIND9/AdGuard wiring, `dnssec-policy`/`inline-signing`, split-view collisions (`bind.views.duplicate_zones`), occluded parent-zone records and out-of-zone records, zone files/includes (`legacy_dnskey`), `extra_zones`, DHCP failover parity, reservation parity, inventory drift, and optional `--live` server checks (`dig DNSKEY`, private keys, SOA sync).
 - **`victor import`**: Bootstrap or `--merge` pulled configs into schema-validated `inventory/*.yaml` (`network.yaml`, `rooms.yaml`, `hosts.yaml`); refuses on missing zone `$INCLUDE` files unless `--allow-missing-includes` is passed.
 - **`victor room` / `victor host`**: Soft per-room `/23` IP block allocator, overlap detection, overflow warnings, routed VM host placement in `extra_zones`, and safe host lifecycle (`pending` -> `active` -> `offline` -> `retired`).
 - **`victor discover`**: Reconcile `dhcpd.leases`, `ip neigh`, and optional `nmap -sn` scans without ever auto-deleting offline hosts.
-- **`victor build`**: Render deterministic primary & secondary BIND9 (including `dnssec-policy`, auto parent `NS` delegations, multi-zone `/24` PTRs) and ISC DHCP configs with DDNS `DHCID` preservation and local/Docker validation.
+- **`victor build`**: Render deterministic primary & secondary BIND9 (including `acl`, `logging`, `controls`, `statistics-channels`, `allow-query`/`allow-recursion`, `dnssec-policy`, auto parent `NS` delegations, multi-zone `/24` PTRs) and ISC DHCP configs with DDNS `DHCID` preservation and local/Docker validation.
 - **`victor deploy`**: Unified diff preview (`--dry-run`), timestamped backups (including primary on-host `/keys/` backup), staged remote validation, `rndc freeze/thaw`, service reload (`--force-reload`, `--allow-unvalidated`), `dig` smoke checks across all managed zones, and automatic rollback on failure.
 
 ## Quickstart
@@ -22,7 +22,7 @@ A DevOps-first CLI tool for managing a dual-server homelab running **BIND9 (`nam
 ```bash
 # Run from source with uv
 uv sync
-uv run victor --help
+uv run victor --version
 uv run victor doctor
 
 # Or install CLI globally from a release wheel

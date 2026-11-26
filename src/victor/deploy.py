@@ -174,8 +174,8 @@ def _load_verified_manifest_targets(
     manifest = BuildManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
     if not manifest.validation_passed and not allow_unvalidated:
         raise DeployError(
-            "Build manifest was created without validation (--no-validate); "
-            "re-run 'victor build' or pass --allow-unvalidated."
+            "Build manifest is unvalidated (--no-validate or missing local/Docker validators); "
+            "re-run 'victor build' (with Docker or bind9/dhcpd tools) or pass --allow-unvalidated."
         )
     if any(v.status == "fail" for v in manifest.validations):
         raise DeployError("Build manifest contains failed validations; refusing to deploy.")
