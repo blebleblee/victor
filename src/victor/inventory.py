@@ -128,8 +128,31 @@ class ZoneExtraRecord(BaseModel):
         return cleaned
 
 
-class DnssecPolicyConfig(BaseModel):
-    """Named BIND9 `dnssec-policy` block stored in `inventory/network.yaml`."""
+def _count_braces_outside_quotes(stmt: str) -> tuple[int, int]:
+    opens = 0
+    closes = 0
+    in_quotes = False
+    escaped = False
+    for ch in stmt:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quotes:
+            escaped = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            continue
+        if not in_quotes:
+            if ch == "{":
+                opens += 1
+            elif ch == "}":
+                closes += 1
+    return opens, closes
+
+
+class BindStatementBlockConfig(BaseModel):
+    """Semicolon-terminated BIND9 block (`acl`, `logging`, `controls`, `statistics-channels`)."""
 
     statements: list[str] = Field(default_factory=list)
 
@@ -140,13 +163,18 @@ class DnssecPolicyConfig(BaseModel):
         cleaned: list[str] = []
         for idx, stmt in enumerate(value):
             _validate_single_line(stmt, f"statements[{idx}]")
-            depth += stmt.count("{") - stmt.count("}")
+            opens, closes = _count_braces_outside_quotes(stmt)
+            depth += opens - closes
             if depth < 0:
-                raise ValueError("Unbalanced '}' in dnssec-policy statements.")
+                raise ValueError("Unbalanced '}' in BIND block statements.")
             cleaned.append(stmt)
         if depth != 0:
-            raise ValueError("Unclosed '{' in dnssec-policy statements.")
+            raise ValueError("Unclosed '{' in BIND block statements.")
         return cleaned
+
+
+class DnssecPolicyConfig(BindStatementBlockConfig):
+    """Named BIND9 `dnssec-policy` block stored in `inventory/network.yaml`."""
 
 
 class ZoneSettings(BaseModel):
@@ -202,8 +230,29 @@ class NetworkInventory(BaseModel):
     ddns_zones: list[str] = Field(default_factory=list)
     extra_zones: list[HypervisorZoneConfig] = Field(default_factory=list)
     dnssec_policies: dict[str, DnssecPolicyConfig] = Field(default_factory=dict)
+    acls: dict[str, BindStatementBlockConfig] = Field(default_factory=dict)
+    logging: BindStatementBlockConfig | None = None
+    controls: BindStatementBlockConfig | None = None
+    statistics_channels: BindStatementBlockConfig | None = None
+    allow_query: list[str] = Field(default_factory=list)
+    allow_recursion: list[str] = Field(default_factory=list)
+    extra_key_includes: list[str] = Field(default_factory=list)
     dhcp: DhcpServiceSettings = Field(default_factory=DhcpServiceSettings)
     zones: dict[str, ZoneSettings] = Field(default_factory=dict)
+
+    @field_validator("dnssec_policies", "acls")
+    @classmethod
+    def validate_named_block_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
+        for name in value:
+            _validate_config_token(name, "bind_block_name")
+        return value
+
+    @field_validator("allow_query", "allow_recursion", "extra_key_includes")
+    @classmethod
+    def validate_named_option_lists(cls, value: list[str]) -> list[str]:
+        return [
+            _validate_config_token(item, "named_option_item", allow_slash=True) for item in value
+        ]
 
     def allowed_host_networks(self) -> list[ipaddress.IPv4Network]:
         """Return primary `subnet_cidr` plus any routed `extra_zones[].subnets`."""

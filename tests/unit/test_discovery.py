@@ -284,3 +284,21 @@ def test_reconcile_allows_dynamic_lease_reuse_without_ip_conflict() -> None:
     new_tablet = next(h for h in inv.hosts if h.hostname == "new-tablet")
     assert old_phone.ip is None
     assert new_tablet.ip == ipaddress.IPv4Address("192.168.1.120")
+
+
+def test_reconcile_skips_configured_gateway_without_host_entry() -> None:
+    inv = _sample_inventory()
+    inv.network.gateway = ipaddress.IPv4Address("192.168.0.1")
+    report = reconcile_discovery(
+        inv,
+        [
+            DiscoveredDevice(
+                ip=ipaddress.IPv4Address("192.168.0.1"),
+                mac="fc:ec:da:43:57:54",
+                sources=["neigh:primary"],
+            )
+        ],
+        snapshot_id="20261125T150500Z",
+    )
+    assert report.summary_counts["new_pending"] == 0
+    assert not any(h.ip == ipaddress.IPv4Address("192.168.0.1") for h in inv.hosts)

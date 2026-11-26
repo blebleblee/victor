@@ -477,6 +477,9 @@ def reconcile_discovery(
                 )
                 continue
 
+            if inventory.network.gateway is not None and obs.ip == inventory.network.gateway:
+                continue
+
             if obs.ip in dynamic_by_ip:
                 old_dyn = dynamic_by_ip.pop(obs.ip)
                 old_dyn.ip = None
@@ -557,7 +560,7 @@ def reconcile_discovery(
 
         if matched.ip != obs.ip:
             if matched.mode == "dynamic":
-                if obs.ip not in fixed_ips:
+                if obs.ip not in fixed_ips and obs.ip != inventory.network.gateway:
                     if obs.ip in dynamic_by_ip:
                         prev_dyn = dynamic_by_ip.pop(obs.ip)
                         prev_dyn.ip = None

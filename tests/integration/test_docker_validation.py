@@ -131,6 +131,21 @@ def test_docker_validates_dnssec_policy_and_extra_hypervisor_zones(tmp_path: Pat
                     ]
                 )
             },
+            acls={
+                "trusted": DnssecPolicyConfig(statements=["192.168.0.0/23;", "localhost;"]),
+            },
+            logging=DnssecPolicyConfig(
+                statements=[
+                    'channel default_debug { file "data/named.run"; severity dynamic; };',
+                    "category default { default_debug; };",
+                ]
+            ),
+            controls=DnssecPolicyConfig(
+                statements=["inet 127.0.0.1 port 953 allow { localhost; };"]
+            ),
+            statistics_channels=DnssecPolicyConfig(
+                statements=["inet 127.0.0.1 port 8053 allow { trusted; };"]
+            ),
             extra_zones=[
                 HypervisorZoneConfig(
                     domain="vmhost.lab.home.arpa",

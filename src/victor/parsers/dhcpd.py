@@ -73,6 +73,7 @@ class DhcpConfig(BaseModel):
     authoritative: bool = False
     domain_name: str | None = None
     domain_name_servers: list[str] = Field(default_factory=list)
+    routers: list[str] = Field(default_factory=list)
     failover_peers: dict[str, DhcpFailoverPeer] = Field(default_factory=dict)
     subnets: list[DhcpSubnet] = Field(default_factory=list)
     hosts: list[DhcpHostReservation] = Field(default_factory=list)
@@ -522,8 +523,11 @@ def parse_dhcpd_conf(
                     config.domain_name = words[2].rstrip(".")
                 elif opt == "domain-name-servers":
                     config.domain_name_servers = words[2:]
-                elif opt == "routers" and active_subnet is not None:
-                    active_subnet.routers = words[2:]
+                elif opt == "routers":
+                    if active_subnet is not None:
+                        active_subnet.routers = words[2:]
+                    else:
+                        config.routers = words[2:]
 
     _parse_block_tokens(_tokenize_dhcpd(content), source_path)
     return config

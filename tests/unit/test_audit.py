@@ -628,3 +628,43 @@ def test_build_then_audit_poolless_reservation_only_passes_failover_check(tmp_pa
     pool_report = audit_workspace(cfg, base_dir=tmp_path)
     pool_ids = {f.check_id: f for f in pool_report.findings}
     assert pool_ids["dhcp.failover.configured"].severity == "fail"
+
+
+def test_audit_flags_occluded_parent_records_and_out_of_zone_records(tmp_path: Path) -> None:
+    snap_root = _seed_healthy_snapshot(tmp_path)
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/var/lib/named/master/home.arpa.zone",
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+ns1 IN A 192.168.0.2
+lab.home.arpa. IN NS ns1.lab.home.arpa.
+ns1.lab.home.arpa. IN A 192.168.0.2
+hidden.lab.home.arpa. IN A 192.168.0.50
+""",
+    )
+    _write_snapshot_file(
+        snap_root,
+        "primary",
+        "/var/lib/named/master/lab.home.arpa.zone",
+        """$TTL 1D
+@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112401 3H 15M 1W 1D )
+  IN NS ns1.home.arpa.
+ns1 IN A 192.168.0.2
+wrong.other.example. IN A 192.168.0.60
+""",
+    )
+    report = audit_workspace(_base_config(), base_dir=tmp_path)
+    by_id = {f.check_id: f for f in report.findings}
+    occ = by_id["bind.zonefile.home.arpa.occluded_records"]
+    assert occ.severity == "fail"
+    assert "1 hidden record(s)" in occ.title
+    assert "hidden.lab.home.arpa" in occ.detail
+    assert "ns1.lab.home.arpa" not in occ.detail
+
+    ooz = by_id["bind.zonefile.lab.home.arpa.out_of_zone"]
+    assert ooz.severity == "warn"
+    assert "1 out-of-zone record(s)" in ooz.title
+    assert "wrong.other.example" in ooz.detail

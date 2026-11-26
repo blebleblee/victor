@@ -62,7 +62,7 @@ host_app = typer.Typer(
 )
 app.add_typer(room_app, name="room")
 app.add_typer(host_app, name="host")
-console = Console()
+console = Console(emoji=False)
 
 
 @dataclass(frozen=True)

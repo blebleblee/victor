@@ -372,6 +372,84 @@ def _audit_primary_zone_file(
             )
         )
 
+    clean_zone = zone_name.strip().lower().rstrip(".") or "."
+    hosted_zones = {
+        z_key.strip().lower().rstrip(".")
+        for z_key, z_decl in named_cfg.zones.items()
+        if z_decl.zone_type in ("master", "slave")
+    }
+    child_zones = sorted(
+        (
+            z
+            for z in hosted_zones
+            if z != clean_zone and (clean_zone == "." or z.endswith(f".{clean_zone}"))
+        ),
+        key=len,
+        reverse=True,
+    )
+    glue_by_child: dict[str, set[str]] = {}
+    for rec in parsed_zone.records:
+        if rec.rtype != "NS":
+            continue
+        rec_fqdn = rec.fqdn.strip().lower().rstrip(".")
+        if rec_fqdn in child_zones:
+            target = rec.rdata.strip().lower().rstrip(".")
+            if target == rec_fqdn or target.endswith(f".{rec_fqdn}"):
+                glue_by_child.setdefault(rec_fqdn, set()).add(target)
+
+    occluded: list[tuple[str, str]] = []
+    out_of_zone: list[str] = []
+    for rec in parsed_zone.records:
+        rec_fqdn = rec.fqdn.strip().lower().rstrip(".")
+        if clean_zone != "." and rec_fqdn != clean_zone and not rec_fqdn.endswith(f".{clean_zone}"):
+            out_of_zone.append(f"{rec.fqdn} {rec.rtype} {rec.rdata}")
+            continue
+        for child in child_zones:
+            if rec_fqdn == child or rec_fqdn.endswith(f".{child}"):
+                is_cut_record = rec_fqdn == child and rec.rtype in ("NS", "DS")
+                is_glue = rec.rtype in ("A", "AAAA") and rec_fqdn in glue_by_child.get(child, set())
+                if not is_cut_record and not is_glue:
+                    occluded.append((child, f"{rec.fqdn} {rec.rtype} {rec.rdata}"))
+                break
+
+    if occluded:
+        children_summary = ", ".join(sorted({child for child, _ in occluded}))
+        samples = "; ".join(desc for _, desc in occluded[:5])
+        suffix = f" (+{len(occluded) - 5} more)" if len(occluded) > 5 else ""
+        findings.append(
+            AuditFinding(
+                check_id=f"bind.zonefile.{zone_name}.occluded_records",
+                category="bind",
+                severity="fail",
+                server=server_name,
+                title=(
+                    f"{len(occluded)} hidden record(s) in '{zone_name}' occluded by child zone(s)"
+                ),
+                detail=f"Child zone(s): {children_summary}. Examples: {samples}{suffix}",
+                remediation=(
+                    "Move non-delegation records into their child zone file and keep only "
+                    "`NS`, `DS`, and in-bailiwick glue in the parent zone."
+                ),
+            )
+        )
+
+    if out_of_zone:
+        samples = "; ".join(out_of_zone[:5])
+        suffix = f" (+{len(out_of_zone) - 5} more)" if len(out_of_zone) > 5 else ""
+        findings.append(
+            AuditFinding(
+                check_id=f"bind.zonefile.{zone_name}.out_of_zone",
+                category="bind",
+                severity="warn",
+                server=server_name,
+                title=f"{len(out_of_zone)} out-of-zone record(s) in '{zone_name}' ignored by BIND",
+                detail=f"Examples: {samples}{suffix}",
+                remediation=(
+                    f"Move these records to their own zone or qualify owners inside '{zone_name}'."
+                ),
+            )
+        )
+
     a_by_fqdn: dict[str, set[str]] = defaultdict(set)
     for rec in parsed_zone.records:
         if rec.rtype != "A":

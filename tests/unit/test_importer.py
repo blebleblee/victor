@@ -376,7 +376,7 @@ vm1 IN A 192.168.50.10
     assert by_name[("vm1", "vmhost.lab.example.home")].ip == ipaddress.IPv4Address("192.168.50.10")
 
 
-def test_import_warns_about_unmodeled_named_conf_statements(tmp_path: Path) -> None:
+def test_import_preserves_acl_logging_controls_stats_and_warns_unmodeled(tmp_path: Path) -> None:
     snap_id = "20261125T071000Z"
     snaps = tmp_path / "snapshots"
     snaps.mkdir(parents=True)
@@ -384,20 +384,44 @@ def test_import_warns_about_unmodeled_named_conf_statements(tmp_path: Path) -> N
     files = snaps / snap_id / "primary" / "files"
     (files / "etc").mkdir(parents=True)
     (files / "etc" / "named.conf").write_text(
-        'acl "trusted" { 192.168.0.0/23; };\noptions { directory "/var/lib/named"; };\n',
+        """include "/etc/named.d/ddns.key";
+include "/etc/rndc.key";
+acl "trusted" { 192.168.0.0/23; localhost; };
+logging {
+    channel default_log { file "/var/log/named/default.log"; severity info; };
+    category default { default_log; };
+};
+controls { inet 127.0.0.1 port 953 allow { localhost; } keys { "rndc-key"; }; };
+statistics-channels { inet 127.0.0.1 port 8053 allow { trusted; }; };
+managed-keys { "." initial-key 257 3 8 "AwEAAa=="; };
+options { directory "/var/lib/named"; allow-query { trusted; }; };
+""",
         encoding="utf-8",
     )
     (files / "etc" / "dhcpd.conf").write_text(
-        "subnet 192.168.0.0 netmask 255.255.254.0 {}\n", encoding="utf-8"
+        'include "/etc/named.d/ddns.key";\nsubnet 192.168.0.0 netmask 255.255.254.0 {}\n',
+        encoding="utf-8",
     )
     cfg = VictorConfig.model_validate(
         {"servers": {"primary": {"role": "primary", "host": "192.168.0.2"}}}
     )
     res = import_snapshot_to_inventory(cfg, base_dir=tmp_path)
     assert any(
-        "Unmodeled named.conf statement(s) (acl)" in w and "/etc/named.conf" in w
+        "Unmodeled named.conf statement(s) (managed-keys)" in w and "/etc/named.conf" in w
         for w in res.warnings
     )
+    assert not any("acl" in w or "logging" in w or "controls" in w for w in res.warnings)
+    inv = load_inventory(tmp_path / "inventory")
+    assert inv.network.acls["trusted"].statements == ["192.168.0.0/23;", "localhost;"]
+    assert inv.network.allow_query == ["trusted"]
+    assert inv.network.logging is not None
+    assert "category default { default_log; };" in inv.network.logging.statements
+    assert inv.network.controls is not None
+    assert 'keys { "rndc-key"; }' in inv.network.controls.statements[0]
+    assert inv.network.statistics_channels is not None
+    assert "port 8053" in inv.network.statistics_channels.statements[0]
+    assert inv.network.dhcp.ddns_key_include == "/etc/named.d/ddns.key"
+    assert inv.network.extra_key_includes == ["/etc/rndc.key"]
 
 
 def test_import_to_build_roundtrip_relative_ns_shared_ip_ttl_and_dhcp_conditionals(
@@ -648,3 +672,36 @@ host nas {
         encoding="utf-8"
     )
     assert "range 192.168.1.100 192.168.1.200;" in built_dhcpd
+
+
+def test_import_and_build_global_option_routers(tmp_path: Path) -> None:
+    from victor.build import build_configs
+
+    snap_id = "20261125T150000Z"
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "LATEST").write_text(f"{snap_id}\n", encoding="utf-8")
+    files = snaps / snap_id / "primary" / "files"
+    (files / "etc").mkdir(parents=True)
+    (files / "etc" / "dhcpd.conf").write_text(
+        """option routers 192.168.0.1;
+subnet 192.168.0.0 netmask 255.255.254.0 {
+}
+host nas {
+    hardware ethernet aa:bb:cc:dd:ee:10;
+    fixed-address 192.168.0.10;
+}
+""",
+        encoding="utf-8",
+    )
+
+    cfg = _config()
+    import_snapshot_to_inventory(cfg, base_dir=tmp_path)
+    inv = load_inventory(tmp_path / "inventory")
+    assert inv.network.gateway == ipaddress.IPv4Address("192.168.0.1")
+
+    build_configs(cfg, base_dir=tmp_path, validate=False)
+    built_dhcpd = (tmp_path / "generated" / "primary" / "etc" / "dhcpd.conf").read_text(
+        encoding="utf-8"
+    )
+    assert "option routers 192.168.0.1;" in built_dhcpd

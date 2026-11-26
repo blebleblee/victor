@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import subprocess
@@ -439,10 +440,11 @@ def _self_audit_generated(
             named_cfg = parse_named_conf(
                 named_txt, source_path=server_cfg.paths.named_conf, file_loader=loader
             )
+            ignored_missing_includes = set(inventory.network.extra_key_includes)
+            if inventory.network.dhcp.ddns_key_include:
+                ignored_missing_includes.add(inventory.network.dhcp.ddns_key_include)
             missing_inc = [
-                p
-                for p in named_cfg.missing_includes
-                if p != inventory.network.dhcp.ddns_key_include
+                p for p in named_cfg.missing_includes if p not in ignored_missing_includes
             ]
             if missing_inc:
                 checks.append(
@@ -560,6 +562,45 @@ def _self_audit_generated(
     return checks
 
 
+def _referenced_extra_key_names(inventory: Inventory) -> list[str]:
+    """Collect TSIG/rndc key names referenced by modeled BIND blocks."""
+    names: list[str] = []
+    block_sources = [*inventory.network.acls.values()]
+    for blk in (
+        inventory.network.logging,
+        inventory.network.controls,
+        inventory.network.statistics_channels,
+    ):
+        if blk is not None:
+            block_sources.append(blk)
+
+    for blk in block_sources:
+        joined = " ".join(blk.statements)
+        for group in re.findall(r"\bkeys\s*\{([^}]*)\}", joined, flags=re.IGNORECASE):
+            for tok in re.findall(r'"([^"]+)"|([A-Za-z0-9._-]+)', group):
+                cand = (tok[0] or tok[1]).strip()
+                if cand and cand != inventory.network.dhcp.ddns_key_name and cand not in names:
+                    names.append(cand)
+        for tok in re.findall(r'\bkey\s+"?([A-Za-z0-9._-]+)"?', joined, flags=re.IGNORECASE):
+            if tok and tok != inventory.network.dhcp.ddns_key_name and tok not in names:
+                names.append(tok)
+    return names
+
+
+def _write_dummy_tsig_key(dest: Path, key_names: list[str]) -> None:
+    if dest.exists() or not key_names:
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    blocks = [
+        f'key "{name}" {{\n'
+        "    algorithm hmac-sha256;\n"
+        '    secret "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";\n'
+        "};\n"
+        for name in key_names
+    ]
+    dest.write_text("\n".join(blocks), encoding="utf-8")
+
+
 def _stage_with_dummy_ddns_key(
     *,
     server_root: Path,
@@ -571,16 +612,14 @@ def _stage_with_dummy_ddns_key(
     key_inc = inventory.network.dhcp.ddns_key_include
     key_name = inventory.network.dhcp.ddns_key_name
     if key_inc and key_name:
-        key_dest = staging_dir / key_inc.lstrip("/")
-        if not key_dest.exists():
-            key_dest.parent.mkdir(parents=True, exist_ok=True)
-            key_dest.write_text(
-                f'key "{key_name}" {{\n'
-                "    algorithm hmac-sha256;\n"
-                '    secret "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";\n'
-                "};\n",
-                encoding="utf-8",
-            )
+        _write_dummy_tsig_key(staging_dir / key_inc.lstrip("/"), [key_name])
+    extra_key_names = _referenced_extra_key_names(inventory)
+    for extra_inc in inventory.network.extra_key_includes:
+        fallback_name = "rndc-key" if "rndc" in extra_inc.lower() else "victor-dummy-key"
+        _write_dummy_tsig_key(
+            staging_dir / extra_inc.lstrip("/"),
+            extra_key_names or [fallback_name],
+        )
 
 
 def _rewrite_paths_for_local_check(
@@ -600,6 +639,8 @@ def _rewrite_paths_for_local_check(
         key_inc = inventory.network.dhcp.ddns_key_include
         if key_inc:
             text = text.replace(f'"{key_inc}"', f'"{srv_stage / key_inc.lstrip("/")}"')
+        for extra_inc in inventory.network.extra_key_includes:
+            text = text.replace(f'"{extra_inc}"', f'"{srv_stage / extra_inc.lstrip("/")}"')
         named_path.write_text(text, encoding="utf-8")
 
     dhcpd_path = srv_stage / server_cfg.paths.dhcpd_conf.lstrip("/")
@@ -1246,6 +1287,18 @@ def build_configs(
             )
 
             listen_addrs = ["127.0.0.1", str(my_ip)]
+            raw_query = inventory.network.allow_query or ["localhost", *allowed_query_cidrs]
+            raw_recursion = (
+                inventory.network.allow_recursion
+                or inventory.network.allow_query
+                or ["localhost", *allowed_query_cidrs]
+            )
+            allow_query_items = [
+                f'key "{item[4:]}"' if item.startswith("key:") else item for item in raw_query
+            ]
+            allow_recursion_items = [
+                f'key "{item[4:]}"' if item.startswith("key:") else item for item in raw_recursion
+            ]
             named_content = named_tpl.render(
                 role=srv_cfg.role,
                 named_data_dir=srv_cfg.paths.named_data_dir,
@@ -1254,9 +1307,16 @@ def build_configs(
                 listen_on_addrs="; ".join(listen_addrs),
                 subnet_cidr=inventory.network.subnet_cidr,
                 allowed_query_cidrs=allowed_query_cidrs,
+                allow_query_items=allow_query_items,
+                allow_recursion_items=allow_recursion_items,
                 secondary_ips=[str(s) for s in secondary_ips],
                 dnssec_policies=inventory.network.dnssec_policies,
+                acls=inventory.network.acls,
+                logging=inventory.network.logging,
+                controls=inventory.network.controls,
+                statistics_channels=inventory.network.statistics_channels,
                 ddns_key_include=inventory.network.dhcp.ddns_key_include,
+                extra_key_includes=inventory.network.extra_key_includes,
                 zones_include_path=zones_include_path,
             )
             manifest.files.append(

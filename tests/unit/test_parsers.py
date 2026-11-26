@@ -223,15 +223,43 @@ def test_parse_named_conf_dnssec_policy_and_zone_options() -> None:
     assert z.inline_signing is True
 
 
-def test_parse_named_conf_records_unmodeled_statements() -> None:
+def test_parse_named_conf_acl_logging_controls_stats_and_unmodeled() -> None:
     conf = """
-    acl "trusted" { 192.168.0.0/23; };
-    logging { channel default_debug { file "data/named.run"; }; };
-    controls { inet 127.0.0.1 allow { localhost; }; };
+    acl "trusted" { 192.168.0.0/23; localhost; !192.168.0.99; };
+    logging {
+        channel default_debug { file "data/named.run"; severity dynamic; };
+        category default { default_debug; };
+    };
+    controls { inet 127.0.0.1 port 953 allow { localhost; } keys { "rndc-key"; }; };
+    statistics-channels { inet 127.0.0.1 port 8053 allow { trusted; }; };
+    managed-keys { "." initial-key 257 3 8 "AwEAAa=="; };
+    server 192.168.0.3 { bogus yes; };
     options { directory "/var/lib/named"; };
     """
     parsed = parse_named_conf(conf)
-    assert parsed.unmodeled_statements == ["acl", "logging", "controls"]
+    assert "trusted" in parsed.acls
+    assert parsed.acls["trusted"].statements == [
+        "192.168.0.0/23;",
+        "localhost;",
+        "!192.168.0.99;",
+    ]
+    assert parsed.logging is not None
+    assert parsed.logging.statements == [
+        'channel default_debug { file "data/named.run"; severity dynamic; };',
+        "category default { default_debug; };",
+    ]
+    assert parsed.controls is not None
+    assert parsed.controls.statements == [
+        'inet 127.0.0.1 port 953 allow { localhost; } keys { "rndc-key"; };'
+    ]
+    assert parsed.statistics_channels is not None
+    assert parsed.statistics_channels.statements == ["inet 127.0.0.1 port 8053 allow { trusted; };"]
+    assert parsed.unmodeled_statements == ["managed-keys", "server"]
+
+    empty_ctrl = parse_named_conf('controls {}; options { directory "/var/lib/named"; };')
+    assert empty_ctrl.controls is not None
+    assert empty_ctrl.controls.statements == []
+    assert empty_ctrl.unmodeled_statements == []
 
 
 def test_parse_dhcpd_nested_conditionals_do_not_hang() -> None:
@@ -447,3 +475,16 @@ def test_parsers_fuzz_randomized_inputs_complete_quickly() -> None:
         parse_zone_file(zone_text, origin="home.arpa")
     elapsed = time.monotonic() - start
     assert elapsed < 2.0
+
+
+def test_parse_dhcpd_conf_global_option_routers() -> None:
+    conf = """
+    option routers 192.168.0.1;
+    option domain-name-servers 192.168.0.2, 192.168.0.3;
+    subnet 192.168.0.0 netmask 255.255.254.0 {
+        range 192.168.1.100 192.168.1.200;
+    }
+    """
+    parsed = parse_dhcpd_conf(conf)
+    assert parsed.routers == ["192.168.0.1"]
+    assert parsed.subnets[0].routers == []

@@ -2,6 +2,19 @@
 {% if ddns_key_include %}
 include "{{ ddns_key_include }}";
 {% endif %}
+{% for key_inc in extra_key_includes %}
+include "{{ key_inc }}";
+{% endfor %}
+{% if acls %}
+
+{% for acl_name, acl in acls.items() %}
+acl "{{ acl_name }}" {
+{% for stmt in acl.statements %}
+    {{ stmt }}
+{% endfor %}
+};
+{% endfor %}
+{% endif %}
 
 options {
     directory "{{ named_data_dir }}";
@@ -10,8 +23,8 @@ options {
     dnssec-validation auto;
     listen-on { {{ listen_on_addrs }}; };
     listen-on-v6 { none; };
-    allow-query { localhost; {% for cidr in allowed_query_cidrs %}{{ cidr }}; {% endfor %}};
-    allow-recursion { localhost; {% for cidr in allowed_query_cidrs %}{{ cidr }}; {% endfor %}};
+    allow-query { {% for item in allow_query_items %}{{ item }}; {% endfor %}};
+    allow-recursion { {% for item in allow_recursion_items %}{{ item }}; {% endfor %}};
 {% if role == "primary" and secondary_ips %}
     allow-transfer { {% for ip in secondary_ips %}{{ ip }}; {% endfor %}};
     also-notify { {% for ip in secondary_ips %}{{ ip }}; {% endfor %}};
@@ -19,6 +32,30 @@ options {
     allow-transfer { none; };
 {% endif %}
 };
+{% if logging is not none %}
+
+logging {
+{% for stmt in logging.statements %}
+    {{ stmt }}
+{% endfor %}
+};
+{% endif %}
+{% if controls is not none %}
+
+controls {
+{% for stmt in controls.statements %}
+    {{ stmt }}
+{% endfor %}
+};
+{% endif %}
+{% if statistics_channels is not none %}
+
+statistics-channels {
+{% for stmt in statistics_channels.statements %}
+    {{ stmt }}
+{% endfor %}
+};
+{% endif %}
 {% if role == "primary" and dnssec_policies %}
 
 {% for pol_name, pol in dnssec_policies.items() %}

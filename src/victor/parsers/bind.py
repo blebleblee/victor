@@ -45,6 +45,12 @@ class BindDnssecPolicy(BaseModel):
     statements: list[str] = Field(default_factory=list)
 
 
+class BindNamedBlock(BaseModel):
+    """Parsed brace-delimited block (`acl`, `logging`, `controls`, `statistics-channels`)."""
+
+    statements: list[str] = Field(default_factory=list)
+
+
 class NamedConfig(BaseModel):
     """Structured representation of a BIND9 named.conf (including includes)."""
 
@@ -52,10 +58,16 @@ class NamedConfig(BaseModel):
     forwarders: list[BindForwarder] = Field(default_factory=list)
     forward_mode: str | None = None
     listen_on: list[str] = Field(default_factory=list)
+    allow_query: list[str] = Field(default_factory=list)
+    allow_recursion: list[str] = Field(default_factory=list)
     allow_transfer: list[str] = Field(default_factory=list)
     also_notify: list[str] = Field(default_factory=list)
     dnssec_validation: str | None = None
     dnssec_policies: dict[str, BindDnssecPolicy] = Field(default_factory=dict)
+    acls: dict[str, BindNamedBlock] = Field(default_factory=dict)
+    logging: BindNamedBlock | None = None
+    controls: BindNamedBlock | None = None
+    statistics_channels: BindNamedBlock | None = None
     keys: list[str] = Field(default_factory=list)
     key_includes: list[str] = Field(default_factory=list)
     zones: dict[str, BindZoneConfig] = Field(default_factory=dict)
@@ -219,6 +231,20 @@ def _read_block(tokens: list[_Token], idx: int) -> tuple[list[_Token], int]:
     return inner, idx
 
 
+def _extract_brace_block(tokens: list[_Token], idx: int) -> tuple[list[_Token], int, bool]:
+    """Scan from `idx` to `{ ... }`, returning `(inner_tokens, next_idx, found_brace)`."""
+    n = len(tokens)
+    j = idx
+    while j < n and tokens[j].kind not in ("lbrace", "semi"):
+        j += 1
+    if j < n and tokens[j].kind == "lbrace":
+        inner, nxt = _read_block(tokens, j)
+        return inner, nxt, True
+    if j < n and tokens[j].kind == "semi":
+        return [], j + 1, False
+    return [], j, False
+
+
 def _extract_brace_items(stmt_tokens: list[_Token]) -> list[str]:
     """Split semicolon-delimited items inside a `{ item1; item2; }` argument."""
     inner = [t for t in stmt_tokens if t.kind not in ("lbrace", "rbrace")]
@@ -281,6 +307,10 @@ def _parse_options_block(inner: list[_Token], config: NamedConfig) -> None:
             config.forward_mode = stmt[0].value.lower()
         elif key == "listen-on":
             config.listen_on = _extract_address_list(stmt)
+        elif key == "allow-query":
+            config.allow_query = _extract_address_list(stmt)
+        elif key == "allow-recursion":
+            config.allow_recursion = _extract_address_list(stmt)
         elif key == "allow-transfer":
             config.allow_transfer = _extract_address_list(stmt)
         elif key == "also-notify":
@@ -471,40 +501,48 @@ def parse_named_conf(
                 _parse_tokens(inner, current_path, current_view=view_name or "default")
                 continue
 
-            if kw == "dnssec-policy" and i + 1 < n:
+            if kw == "dnssec-policy" and i + 1 < n and tokens[i + 1].kind in ("word", "string"):
                 pol_name = tokens[i + 1].value
-                j = i + 2
-                while j < n and tokens[j].kind != "lbrace":
-                    j += 1
-                inner, i = _read_block(tokens, j)
-                config.dnssec_policies[pol_name] = BindDnssecPolicy(
-                    name=pol_name,
-                    statements=_format_block_statements(inner),
-                )
+                inner, i, found_brace = _extract_brace_block(tokens, i + 2)
+                if found_brace:
+                    config.dnssec_policies[pol_name] = BindDnssecPolicy(
+                        name=pol_name,
+                        statements=_format_block_statements(inner),
+                    )
+                continue
+
+            if kw == "acl" and i + 1 < n and tokens[i + 1].kind in ("word", "string"):
+                acl_name = tokens[i + 1].value
+                inner, i, found_brace = _extract_brace_block(tokens, i + 2)
+                if found_brace:
+                    config.acls[acl_name] = BindNamedBlock(
+                        statements=_format_block_statements(inner),
+                    )
+                continue
+
+            if kw in ("logging", "controls", "statistics-channels"):
+                inner, i, found_brace = _extract_brace_block(tokens, i + 1)
+                if found_brace:
+                    stmts = _format_block_statements(inner)
+                    attr_name = kw.replace("-", "_")
+                    existing_block: BindNamedBlock | None = getattr(config, attr_name)
+                    if existing_block is None:
+                        setattr(config, attr_name, BindNamedBlock(statements=stmts))
+                    else:
+                        existing_block.statements.extend(stmts)
                 continue
 
             if kw == "key" and i + 1 < n:
                 key_name = tokens[i + 1].value
-                j = i + 2
-                while j < n and tokens[j].kind != "lbrace":
-                    j += 1
-                _, i = _read_block(tokens, j)
+                _, i, _ = _extract_brace_block(tokens, i + 2)
                 if key_name not in config.keys:
                     config.keys.append(key_name)
                 continue
 
-            # Skip other top-level statements (`acl`, `logging`, `controls`, etc.) and record them.
+            # Skip other top-level statements (`managed-keys`, `server`, `trust-anchors`, etc.).
             if kw not in config.unmodeled_statements:
                 config.unmodeled_statements.append(kw)
-            j = i + 1
-            while j < n and tokens[j].kind not in ("lbrace", "semi"):
-                j += 1
-            if j < n and tokens[j].kind == "lbrace":
-                _, i = _read_block(tokens, j)
-            elif j < n and tokens[j].kind == "semi":
-                i = j + 1
-            else:
-                i = j
+            _, i, _ = _extract_brace_block(tokens, i + 1)
 
     visited.add(posixpath.normpath(source_path))
     _parse_tokens(_tokenize_named_conf(content), source_path)

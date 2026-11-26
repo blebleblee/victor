@@ -525,6 +525,90 @@ def test_build_dnssec_policy_and_extra_hypervisor_zones(tmp_path: Path) -> None:
     assert "192.168.0.3" in parsed_named.zones["home.arpa"].allow_update
 
 
+def test_build_renders_acl_logging_controls_stats_and_extra_key_includes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from victor.build import _stage_with_dummy_ddns_key
+    from victor.inventory import BindStatementBlockConfig, DhcpServiceSettings
+
+    monkeypatch.setattr("victor.build.shutil.which", lambda _: None)
+
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {"subnet_cidr": "192.168.0.0/23", "main_domain": "home.arpa"},
+            "servers": {
+                "primary": {"role": "primary", "host": "192.168.0.2"},
+                "secondary": {"role": "secondary", "host": "192.168.0.3"},
+            },
+        }
+    )
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            main_domain="home.arpa",
+            acls={
+                "trusted": BindStatementBlockConfig(statements=["192.168.0.0/23;", "localhost;"])
+            },
+            logging=BindStatementBlockConfig(
+                statements=[
+                    'channel default_log { file "data/named.run"; severity dynamic; };',
+                    "category default { default_log; };",
+                ]
+            ),
+            controls=BindStatementBlockConfig(
+                statements=['inet 127.0.0.1 port 953 allow { localhost; } keys { "rndc-key"; };']
+            ),
+            statistics_channels=BindStatementBlockConfig(
+                statements=["inet 127.0.0.1 port 8053 allow { trusted; };"]
+            ),
+            allow_query=["trusted"],
+            extra_key_includes=["/etc/rndc.key"],
+            dhcp=DhcpServiceSettings(
+                ddns_key_name="ddns-key",
+                ddns_key_include="/etc/named.d/ddns.key",
+            ),
+            zones={"main": ZoneSettings(name="home.arpa", serial=2026112501)},
+        ),
+        hosts=[],
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    manifest = build_configs(cfg, base_dir=tmp_path, validate=True)
+    self_named = [c for c in manifest.validations if c.name == "self.named_conf"]
+    assert self_named and all(c.status == "pass" for c in self_named)
+
+    for role_dir in ("primary", "secondary"):
+        named_txt = (tmp_path / "generated" / role_dir / "etc" / "named.conf").read_text(
+            encoding="utf-8"
+        )
+        zones_txt = (
+            tmp_path / "generated" / role_dir / "etc" / "named.d" / "victor-zones.conf"
+        ).read_text(encoding="utf-8")
+        assert named_txt.index('acl "trusted"') < named_txt.index("options {")
+        assert 'include "/etc/rndc.key";' in named_txt
+
+        def _load_zones(path: str, zt: str = zones_txt) -> str | None:
+            return zt if path.endswith("victor-zones.conf") else None
+
+        parsed = parse_named_conf(named_txt, file_loader=_load_zones)
+        assert parsed.acls["trusted"].statements == ["192.168.0.0/23;", "localhost;"]
+        assert parsed.allow_query == ["trusted"]
+        assert parsed.allow_recursion == ["trusted"]
+        assert parsed.logging is not None
+        assert parsed.controls is not None
+        assert parsed.statistics_channels is not None
+
+    stage_dir = tmp_path / "stage"
+    _stage_with_dummy_ddns_key(
+        server_root=tmp_path / "generated" / "primary",
+        staging_dir=stage_dir,
+        inventory=inv,
+    )
+    assert 'key "ddns-key"' in (stage_dir / "etc" / "named.d" / "ddns.key").read_text(
+        encoding="utf-8"
+    )
+    assert 'key "rndc-key"' in (stage_dir / "etc" / "rndc.key").read_text(encoding="utf-8")
+
+
 def test_build_marks_unvalidated_when_skipped_and_scopes_reverse_ddns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

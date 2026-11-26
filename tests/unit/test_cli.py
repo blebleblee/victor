@@ -680,13 +680,19 @@ servers:
     diag = snaps / snap_id / "primary" / "diagnostics"
     diag.mkdir(parents=True)
     (diag / "neighbors.json").write_text(
-        '[{"dst": "192.168.0.88", "lladdr": "aa:bb:cc:dd:ee:88", "state": ["REACHABLE"]}]',
+        '[{"dst": "192.168.0.88", "lladdr": "04:cf:8c:cd:63:52", "state": ["REACHABLE"]}]',
         encoding="utf-8",
     )
-    disc_table = runner.invoke(app, ["discover", "--config", str(cfg_path), "--dry-run", "--all"])
+    disc_table = runner.invoke(
+        app,
+        ["discover", "--config", str(cfg_path), "--dry-run", "--all"],
+        env={"COLUMNS": "160"},
+    )
     assert disc_table.exit_code == 0
     assert "Dry-run mode" in disc_table.stdout
-    assert "unknown-ddee88" in disc_table.stdout
+    assert "unknown-cd6352" in disc_table.stdout
+    assert "04:cf:8c:cd:63:52" in disc_table.stdout
+    assert "💿" not in disc_table.stdout
 
 
 def test_backup_keys_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

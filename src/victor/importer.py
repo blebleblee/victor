@@ -14,6 +14,7 @@ from victor.audit import resolve_snapshot_id
 from victor.config import VictorConfig, is_secret_key_path
 from victor.inventory import (
     HOSTNAME_RE,
+    BindStatementBlockConfig,
     DhcpServiceSettings,
     DnssecPolicyConfig,
     DynamicPoolDef,
@@ -254,13 +255,16 @@ def import_snapshot_to_inventory(
         (s for s in dhcp_cfg.subnets if s.cidr == config.network.subnet_cidr),
         dhcp_cfg.subnets[0] if dhcp_cfg.subnets else None,
     )
+    candidate_routers = (
+        matching_subnet.routers if matching_subnet and matching_subnet.routers else dhcp_cfg.routers
+    )
+    for router in candidate_routers:
+        try:
+            gateway = ipaddress.IPv4Address(router)
+            break
+        except ipaddress.AddressValueError:
+            continue
     if matching_subnet is not None:
-        for router in matching_subnet.routers:
-            try:
-                gateway = ipaddress.IPv4Address(router)
-                break
-            except ipaddress.AddressValueError:
-                continue
         for pool in matching_subnet.pools:
             for start_s, end_s in pool.ranges:
                 try:
@@ -643,6 +647,34 @@ def import_snapshot_to_inventory(
         if named_cfg is not None
         else {}
     )
+    acls_inv = (
+        {
+            acl_name: BindStatementBlockConfig(statements=list(acl.statements))
+            for acl_name, acl in named_cfg.acls.items()
+        }
+        if named_cfg is not None
+        else {}
+    )
+    logging_inv = (
+        BindStatementBlockConfig(statements=list(named_cfg.logging.statements))
+        if named_cfg is not None and named_cfg.logging is not None
+        else None
+    )
+    controls_inv = (
+        BindStatementBlockConfig(statements=list(named_cfg.controls.statements))
+        if named_cfg is not None and named_cfg.controls is not None
+        else None
+    )
+    stats_inv = (
+        BindStatementBlockConfig(statements=list(named_cfg.statistics_channels.statements))
+        if named_cfg is not None and named_cfg.statistics_channels is not None
+        else None
+    )
+    extra_key_includes = (
+        list(dict.fromkeys(k for k in named_cfg.key_includes if k != ddns_key_include))
+        if named_cfg is not None
+        else []
+    )
     network_inv = NetworkInventory(
         subnet_cidr=config.network.subnet_cidr,
         gateway=gateway,
@@ -652,6 +684,13 @@ def import_snapshot_to_inventory(
         ddns_zones=list(config.network.ddns_zones),
         extra_zones=list(config.network.extra_zones),
         dnssec_policies=dnssec_policies_inv,
+        acls=acls_inv,
+        logging=logging_inv,
+        controls=controls_inv,
+        statistics_channels=stats_inv,
+        allow_query=list(named_cfg.allow_query) if named_cfg is not None else [],
+        allow_recursion=list(named_cfg.allow_recursion) if named_cfg is not None else [],
+        extra_key_includes=extra_key_includes,
         dhcp=dhcp_settings,
         zones=zone_settings,
     )
