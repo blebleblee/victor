@@ -394,7 +394,7 @@ logging {
 controls { inet 127.0.0.1 port 953 allow { localhost; } keys { "rndc-key"; }; };
 statistics-channels { inet 127.0.0.1 port 8053 allow { trusted; }; };
 managed-keys { "." initial-key 257 3 8 "AwEAAa=="; };
-options { directory "/var/lib/named"; allow-query { trusted; }; };
+options { directory "/var/lib/named"; dnssec-validation no; allow-query { trusted; }; };
 """,
         encoding="utf-8",
     )
@@ -413,6 +413,7 @@ options { directory "/var/lib/named"; allow-query { trusted; }; };
     assert not any("acl" in w or "logging" in w or "controls" in w for w in res.warnings)
     inv = load_inventory(tmp_path / "inventory")
     assert inv.network.acls["trusted"].statements == ["192.168.0.0/23;", "localhost;"]
+    assert inv.network.dnssec_validation == "no"
     assert inv.network.allow_query == ["trusted"]
     assert inv.network.logging is not None
     assert "category default { default_log; };" in inv.network.logging.statements

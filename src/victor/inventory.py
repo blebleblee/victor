@@ -234,6 +234,7 @@ class NetworkInventory(BaseModel):
     logging: BindStatementBlockConfig | None = None
     controls: BindStatementBlockConfig | None = None
     statistics_channels: BindStatementBlockConfig | None = None
+    dnssec_validation: Literal["auto", "yes", "no"] = "auto"
     allow_query: list[str] = Field(default_factory=list)
     allow_recursion: list[str] = Field(default_factory=list)
     extra_key_includes: list[str] = Field(default_factory=list)

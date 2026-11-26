@@ -113,31 +113,7 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish RPM to Gitea Package Registry
-        env:
-          GITEA_TOKEN: ${{ secrets.VICTOR_RELEASE_TOKEN || github.token }}
-        run: |
-          set -eu
-          AUTH_HEADER=$(printf '%s:%s' "${GITHUB_REPOSITORY_OWNER}" "${GITEA_TOKEN}" | base64 -w0)
-          CURL_RPM_CFG=$(mktemp)
-          trap 'rm -f "$CURL_RPM_CFG"' EXIT
-          chmod 600 "$CURL_RPM_CFG"
-          printf 'header = "Authorization: Basic %s"\n' "$AUTH_HEADER" > "$CURL_RPM_CFG"
-          for rpm_file in upload/*.rpm; do
-            RESP=$(curl -sS -w '\n%{http_code}' \
-              -K "$CURL_RPM_CFG" \
-              --upload-file "$rpm_file" \
-              "${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/rpm/upload")
-            CODE=$(printf '%s\n' "$RESP" | tail -n1)
-            if [ "$CODE" = "409" ]; then
-              echo "RPM $rpm_file already exists in registry (HTTP 409); keeping existing."
-            elif [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
-              echo "RPM upload failed (HTTP $CODE): $RESP" >&2
-              exit 1
-            fi
-          done
-
-      - name: Create or Update Gitea Release and Upload Assets
+      - name: Create or Update Release and Upload Assets
         env:
           GITEA_TOKEN: ${{ secrets.VICTOR_RELEASE_TOKEN || github.token }}
         run: |
@@ -152,7 +128,7 @@ jobs:
           BODY=$(cat << EOF
           Self-contained SLES 15 RPM, relocatable Linux x86_64 tarball, and Python wheel for \`${TAG}\`.
 
-          - **SLES 15 RPM registry:**
+          - **SLES 15 RPM registry (when configured):**
             \`\`\`bash
             zypper addrepo ${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/rpm.repo
             zypper --gpg-auto-import-keys refresh
@@ -195,4 +171,36 @@ jobs:
               -F "attachment=@${asset}" \
               "${API_BASE}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
             echo "Uploaded $NAME to release $TAG"
+          done
+
+      - name: Publish RPM to Gitea Package Registry
+        env:
+          RPM_TOKEN: ${{ secrets.VICTOR_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          if [ "${GITHUB_SERVER_URL}" = "https://github.com" ]; then
+            echo "GitHub runner detected; skipping Gitea RPM package registry upload."
+            exit 0
+          fi
+          if [ -z "${RPM_TOKEN}" ]; then
+            echo "::warning::VICTOR_RELEASE_TOKEN secret is not set; skipping Gitea RPM package registry upload (RPM is attached to the Release)."
+            exit 0
+          fi
+          AUTH_HEADER=$(printf '%s:%s' "${GITHUB_REPOSITORY_OWNER}" "${RPM_TOKEN}" | base64 -w0)
+          CURL_RPM_CFG=$(mktemp)
+          trap 'rm -f "$CURL_RPM_CFG"' EXIT
+          chmod 600 "$CURL_RPM_CFG"
+          printf 'header = "Authorization: Basic %s"\n' "$AUTH_HEADER" > "$CURL_RPM_CFG"
+          for rpm_file in upload/*.rpm; do
+            RESP=$(curl -sS -w '\n%{http_code}' \
+              -K "$CURL_RPM_CFG" \
+              --upload-file "$rpm_file" \
+              "${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/rpm/upload")
+            CODE=$(printf '%s\n' "$RESP" | tail -n1)
+            if [ "$CODE" = "409" ]; then
+              echo "RPM $rpm_file already exists in registry (HTTP 409); keeping existing."
+            elif [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
+              echo "RPM upload failed (HTTP $CODE): $RESP" >&2
+              exit 1
+            fi
           done

@@ -4,6 +4,11 @@ All notable changes to Victor are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **BIND9 `dnssec-validation` & release workflow reliability (`src/victor/inventory.py`, `src/victor/importer.py`, `src/victor/build.py`, `src/victor/templates/named.conf.j2`, `.github/workflows/release.yml`):**
+  - Preserved `options { dnssec-validation auto|yes|no; }` from pulled `named.conf` configs into `inventory/network.yaml` and rendered it in `named.conf.j2` (defaulting to `auto`).
+  - Updated `.github/workflows/release.yml` to create/upload Release assets before Gitea Package Registry RPM upload, and skip the Gitea RPM registry cleanly with a warning when `VICTOR_RELEASE_TOKEN` is unset or on `github.com`.
+
 ## [0.2.1] - 2026-11-26
 
 ### Added

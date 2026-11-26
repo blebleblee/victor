@@ -561,6 +561,7 @@ def test_build_renders_acl_logging_controls_stats_and_extra_key_includes(
             statistics_channels=BindStatementBlockConfig(
                 statements=["inet 127.0.0.1 port 8053 allow { trusted; };"]
             ),
+            dnssec_validation="no",
             allow_query=["trusted"],
             extra_key_includes=["/etc/rndc.key"],
             dhcp=DhcpServiceSettings(
@@ -591,6 +592,7 @@ def test_build_renders_acl_logging_controls_stats_and_extra_key_includes(
 
         parsed = parse_named_conf(named_txt, file_loader=_load_zones)
         assert parsed.acls["trusted"].statements == ["192.168.0.0/23;", "localhost;"]
+        assert parsed.dnssec_validation == "no"
         assert parsed.allow_query == ["trusted"]
         assert parsed.allow_recursion == ["trusted"]
         assert parsed.logging is not None

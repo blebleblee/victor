@@ -675,6 +675,16 @@ def import_snapshot_to_inventory(
         if named_cfg is not None
         else []
     )
+    dnssec_val_map: dict[str, Literal["auto", "yes", "no"]] = {
+        "auto": "auto",
+        "yes": "yes",
+        "no": "no",
+    }
+    dnssec_validation_val: Literal["auto", "yes", "no"] = (
+        dnssec_val_map.get(named_cfg.dnssec_validation or "", "auto")
+        if named_cfg is not None
+        else "auto"
+    )
     network_inv = NetworkInventory(
         subnet_cidr=config.network.subnet_cidr,
         gateway=gateway,
@@ -688,6 +698,7 @@ def import_snapshot_to_inventory(
         logging=logging_inv,
         controls=controls_inv,
         statistics_channels=stats_inv,
+        dnssec_validation=dnssec_validation_val,
         allow_query=list(named_cfg.allow_query) if named_cfg is not None else [],
         allow_recursion=list(named_cfg.allow_recursion) if named_cfg is not None else [],
         extra_key_includes=extra_key_includes,

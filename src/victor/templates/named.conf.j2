@@ -20,7 +20,7 @@ options {
     directory "{{ named_data_dir }}";
     forwarders { {{ adguard_host }} port {{ adguard_port }}; };
     forward only;
-    dnssec-validation auto;
+    dnssec-validation {{ dnssec_validation }};
     listen-on { {{ listen_on_addrs }}; };
     listen-on-v6 { none; };
     allow-query { {% for item in allow_query_items %}{{ item }}; {% endfor %}};

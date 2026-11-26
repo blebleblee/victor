@@ -1309,6 +1309,7 @@ def build_configs(
                 allowed_query_cidrs=allowed_query_cidrs,
                 allow_query_items=allow_query_items,
                 allow_recursion_items=allow_recursion_items,
+                dnssec_validation=inventory.network.dnssec_validation,
                 secondary_ips=[str(s) for s in secondary_ips],
                 dnssec_policies=inventory.network.dnssec_policies,
                 acls=inventory.network.acls,
