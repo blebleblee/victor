@@ -892,6 +892,72 @@ def _run_native_or_docker_validators(
     return results
 
 
+def _publish_build(stage_dir: Path, target_dir: Path, server_names: set[str]) -> None:
+    manifest_name = "build-manifest.json"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    current_manifest = target_dir / manifest_name
+    owned: dict[str, set[Path]] = {}
+    if current_manifest.is_symlink():
+        raise BuildError(f"Build manifest is a symlink: {current_manifest}")
+    if current_manifest.exists():
+        try:
+            previous = BuildManifest.model_validate_json(
+                current_manifest.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError) as exc:
+            raise BuildError(
+                f"Cannot verify existing build manifest {current_manifest}: {exc}"
+            ) from exc
+        for entry in previous.files:
+            path = Path(entry.local_rel_path)
+            if (
+                not SAFE_SERVER_NAME_RE.fullmatch(entry.server)
+                or path.is_absolute()
+                or ".." in path.parts
+                or len(path.parts) < 2
+                or path.parts[0] != entry.server
+            ):
+                raise BuildError(f"Invalid build output path in {current_manifest}: {path}")
+            owned.setdefault(entry.server, set()).update((path, *path.parents))
+
+    for name in sorted(server_names | owned.keys()):
+        destination = target_dir / name
+        if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+            raise BuildError(f"Build output path is not a regular directory: {destination}")
+        if not destination.exists():
+            continue
+        if name not in owned or any(
+            path.is_symlink() or path.relative_to(target_dir) not in owned[name]
+            for path in destination.rglob("*")
+        ):
+            raise BuildError(
+                f"Build output directory contains files not owned by Victor: {destination}"
+            )
+
+    previous_dir = Path(tempfile.mkdtemp(prefix=".victor-previous-", dir=stage_dir.parent))
+    moved: list[str] = []
+    installed: list[str] = []
+    try:
+        for name in sorted(server_names | owned.keys()):
+            destination = target_dir / name
+            if destination.exists():
+                destination.rename(previous_dir / name)
+                moved.append(name)
+            if name in server_names:
+                (stage_dir / name).rename(destination)
+                installed.append(name)
+        (stage_dir / manifest_name).replace(current_manifest)
+    except BaseException:
+        for name in reversed(installed):
+            (target_dir / name).rename(stage_dir / name)
+        for name in reversed(moved):
+            (previous_dir / name).rename(target_dir / name)
+        shutil.rmtree(previous_dir, ignore_errors=True)
+        raise
+    else:
+        shutil.rmtree(previous_dir, ignore_errors=True)
+
+
 def build_configs(
     config: VictorConfig,
     *,
@@ -1444,29 +1510,7 @@ def build_configs(
             encoding="utf-8",
         )
 
-        # Promote only per-server output dirs and build-manifest.json into target_dir so
-        # user-supplied paths like `-o .` never lose unrelated files, while stale previously
-        # generated server folders listed in an older build-manifest.json are pruned.
-        target_dir.mkdir(parents=True, exist_ok=True)
-        old_manifest_path = target_dir / "build-manifest.json"
-        if old_manifest_path.is_file():
-            try:
-                old_manifest = BuildManifest.model_validate_json(
-                    old_manifest_path.read_text(encoding="utf-8")
-                )
-                for old_srv in {f.server for f in old_manifest.files}:
-                    if old_srv not in config.servers and SAFE_SERVER_NAME_RE.match(old_srv):
-                        shutil.rmtree(target_dir / old_srv, ignore_errors=True)
-            except ValueError:
-                pass
-        for srv_name in config.servers:
-            staged_srv = stage_build_dir / srv_name
-            dest_srv = target_dir / srv_name
-            if dest_srv.exists():
-                shutil.rmtree(dest_srv)
-            if staged_srv.exists():
-                shutil.copytree(staged_srv, dest_srv)
-        shutil.copy2(stage_build_dir / "build-manifest.json", old_manifest_path)
+        _publish_build(stage_build_dir, target_dir, set(config.servers))
     finally:
         shutil.rmtree(stage_build_dir, ignore_errors=True)
 

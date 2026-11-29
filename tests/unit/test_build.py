@@ -692,3 +692,22 @@ def test_build_omits_failover_peer_when_no_dynamic_pools(tmp_path: Path) -> None
         (tmp_path / "generated" / "primary" / "etc" / "dhcpd.conf").read_text(encoding="utf-8")
     )
     assert not pri_dhcp.failover_peers
+
+
+@pytest.mark.parametrize("already_built", [False, True])
+def test_build_refuses_unowned_files_under_server_output(
+    tmp_path: Path, already_built: bool
+) -> None:
+    _seed_inventory(tmp_path)
+    if already_built:
+        build_configs(_config(), base_dir=tmp_path, output_dir=tmp_path, validate=False)
+    directory = tmp_path / "primary"
+    directory.mkdir(exist_ok=True)
+    unrelated = directory / "keep.txt"
+    unrelated.write_text("unrelated", encoding="utf-8")
+
+    with pytest.raises(BuildError, match="not owned by Victor"):
+        build_configs(_config(), base_dir=tmp_path, output_dir=tmp_path, validate=False)
+
+    assert unrelated.read_text(encoding="utf-8") == "unrelated"
+    assert (tmp_path / "build-manifest.json").exists() == already_built

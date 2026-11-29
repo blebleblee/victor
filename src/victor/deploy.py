@@ -29,6 +29,7 @@ from victor.transport import CommandResult, ParamikoTransport, RemoteTransport
 
 TransportFactory = Callable[[ServerConfig], RemoteTransport]
 ConfirmCallback = Callable[[list["FileDiff"]], bool]
+_DEPLOY_LOCK = "/var/backups/victor/.deploy-lock"
 _BACKUP_DIR_NAME_RE = re.compile(r"^([0-9]{8}T[0-9]{6}Z)(?:-([0-9]+))?$")
 
 
@@ -719,6 +720,7 @@ def _rollback_server(
 ) -> None:
     """Re-freeze DDNS zones, restore backups (bumping serial if needed), thaw, and reload."""
     rollback_ok = True
+    unsafe_zones: set[str] = set()
 
     # Re-freeze any DDNS zones that were already thawed before restoring zone files (ADR 0002).
     if server_cfg.role == "primary":
@@ -735,12 +737,25 @@ def _rollback_server(
                     frozen_zones.append(zone)
                 else:
                     rollback_ok = False
+                    unsafe_zones.add(zone)
                     if fr_res is not None:
                         result.warnings.append(
                             f"Rollback rndc freeze '{zone}' failed: {fr_res.stderr.strip()}"
                         )
 
+    protected_paths = {
+        path
+        for path in (*backed_up_paths, *created_paths)
+        if path.endswith(".zone") and _zone_origin_from_path(path) in unsafe_zones
+    }
+    for path in sorted(protected_paths):
+        result.warnings.append(
+            f"Rollback left {path} in place because its zone could not be frozen."
+        )
+
     for remote_path in backed_up_paths:
+        if remote_path in protected_paths:
+            continue
         backup_file = posixpath.join(backup_dir, remote_path.lstrip("/"))
         if server_cfg.role == "primary" and remote_path.endswith(".zone"):
             zone_origin = _zone_origin_from_path(remote_path)
@@ -795,6 +810,8 @@ def _rollback_server(
                 )
 
     for created in created_paths:
+        if created in protected_paths:
+            continue
         rm_res = _safe_remote_run(
             transport,
             f"rm -f {shlex.quote(created)}",
@@ -1223,6 +1240,7 @@ def deploy_workspace(
     factory: TransportFactory = transport_factory or ParamikoTransport
     ordered_names = _ordered_server_names(config, set(targets))
     transports: dict[str, RemoteTransport] = {}
+    locked_servers: list[str] = []
     frozen_by_server: dict[str, list[str]] = {}
     thawed_by_server: dict[str, list[str]] = {}
     backups_by_server: dict[str, tuple[str, list[str], list[str]]] = {}
@@ -1237,17 +1255,27 @@ def deploy_workspace(
             transports[srv_name] = tr
             srv_res = ServerDeployResult(server=srv_name, role=srv_cfg.role)
             report.servers[srv_name] = srv_res
+            if not dry_run:
+                lock = tr.run(f"mkdir -p /var/backups/victor && mkdir {_DEPLOY_LOCK}", sudo=True)
+                if lock.returncode != 0:
+                    detail = (lock.stderr or lock.stdout).strip() or f"exit {lock.returncode}"
+                    raise DeployError(
+                        f"[{srv_name}] Could not acquire deploy lock {_DEPLOY_LOCK}: {detail}"
+                    )
+                locked_servers.append(srv_name)
+
+        for srv_name in ordered_names:
             final_payloads[srv_name] = _preview_server_targets(
                 srv_name=srv_name,
-                srv_cfg=srv_cfg,
-                transport=tr,
+                srv_cfg=config.servers[srv_name],
+                transport=transports[srv_name],
                 target_files=targets[srv_name],
                 ddns_zones=ddns_zones,
                 freeze_ddns=freeze_ddns,
                 managed_hostnames=managed_hostnames,
                 deployed_serials=deployed_serials,
                 preview_live_files=preview_live_files,
-                srv_res=srv_res,
+                srv_res=report.servers[srv_name],
                 report=report,
             )
 
@@ -1425,6 +1453,21 @@ def deploy_workspace(
                     warnings=report.servers[srv_name].warnings,
                     context=f"Cleanup staging {cleanup_stage}",
                 )
+
+        for srv_name in reversed(locked_servers):
+            result = report.servers[srv_name]
+            released = _safe_remote_run(
+                transports[srv_name],
+                f"rmdir {_DEPLOY_LOCK} && :",
+                sudo=True,
+                warnings=result.warnings,
+                context="Release deploy lock",
+            )
+            if released is not None and released.returncode != 0:
+                detail = (
+                    released.stderr or released.stdout
+                ).strip() or f"exit {released.returncode}"
+                result.warnings.append(f"Could not release deploy lock {_DEPLOY_LOCK}: {detail}")
 
         for cleanup_tr in transports.values():
             with contextlib.suppress(OSError, paramiko.SSHException):

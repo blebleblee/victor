@@ -41,6 +41,7 @@ class DiscoveredDevice(BaseModel):
     mac: str | None = None
     hostname_hint: str | None = None
     sources: list[str] = Field(default_factory=list)
+    observed_at: datetime | None = None
 
 
 class DiscoveryChange(BaseModel):
@@ -235,13 +236,62 @@ def run_nmap_ping_scan(subnet_cidr: str) -> list[DiscoveredDevice]:
     return parse_nmap_xml(proc.stdout, subnet=subnet)
 
 
-def _merge_observations(raw: list[DiscoveredDevice]) -> list[DiscoveredDevice]:
+def _read_timestamp(value: str | None) -> datetime:
+    if value:
+        try:
+            parsed = datetime.fromisoformat(value)
+            return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=UTC)
+
+
+def _snapshot_capture_time(snapshot_root: Path) -> datetime | None:
+    manifest = snapshot_root / "manifest.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            created_at = data.get("created_at") if isinstance(data, dict) else None
+            if isinstance(created_at, str):
+                captured = _read_timestamp(created_at)
+                if captured.year > 1:
+                    return captured
+        except (OSError, ValueError):
+            pass
+    try:
+        return datetime.strptime(snapshot_root.name.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(
+            tzinfo=UTC
+        )
+    except ValueError:
+        return None
+
+
+def _lease_is_current(ends: str | None, captured_at: datetime) -> bool:
+    if ends in (None, "never"):
+        return True
+    try:
+        if ends.startswith("epoch "):
+            return int(ends.removeprefix("epoch ")) > captured_at.timestamp()
+        expiry = datetime.strptime(ends, "%Y/%m/%d %H:%M:%S").replace(tzinfo=UTC)
+        return expiry > captured_at
+    except ValueError:
+        return False
+
+
+def _last_discovery(host: HostEntry) -> datetime:
+    return max(_read_timestamp(host.last_discovery_at), _read_timestamp(host.last_seen))
+
+
+def _merge_observations(
+    raw: list[DiscoveredDevice], observed_at: datetime
+) -> list[DiscoveredDevice]:
     """Merge duplicate device observations by MAC (or IP when MAC is absent)."""
     by_mac: dict[str, DiscoveredDevice] = {}
     no_mac_by_ip: dict[ipaddress.IPv4Address, DiscoveredDevice] = {}
     ip_to_mac: dict[ipaddress.IPv4Address, str] = {}
 
-    for obs in raw:
+    for raw_obs in sorted(raw, key=lambda item: item.observed_at or observed_at):
+        obs = raw_obs.model_copy(update={"observed_at": raw_obs.observed_at or observed_at})
         if obs.mac is not None:
             existing = by_mac.get(obs.mac)
             if existing is None:
@@ -250,6 +300,7 @@ def _merge_observations(raw: list[DiscoveredDevice]) -> list[DiscoveredDevice]:
                     mac=obs.mac,
                     hostname_hint=obs.hostname_hint,
                     sources=list(dict.fromkeys(obs.sources)),
+                    observed_at=obs.observed_at,
                 )
                 by_mac[obs.mac] = merged
             else:
@@ -258,9 +309,11 @@ def _merge_observations(raw: list[DiscoveredDevice]) -> list[DiscoveredDevice]:
                 for src in obs.sources:
                     if src not in existing.sources:
                         existing.sources.append(src)
-                # Prefer neighbor/active IP over older lease IP if lease was listed earlier.
-                if any(s.startswith("neigh") or s == "nmap" for s in obs.sources):
+                if obs.observed_at != existing.observed_at or any(
+                    s.startswith("neigh") or s == "nmap" for s in obs.sources
+                ):
                     existing.ip = obs.ip
+                existing.observed_at = obs.observed_at
             ip_to_mac[obs.ip] = obs.mac
         else:
             existing_ip = no_mac_by_ip.get(obs.ip)
@@ -270,10 +323,12 @@ def _merge_observations(raw: list[DiscoveredDevice]) -> list[DiscoveredDevice]:
                     mac=None,
                     hostname_hint=obs.hostname_hint,
                     sources=list(dict.fromkeys(obs.sources)),
+                    observed_at=obs.observed_at,
                 )
             else:
                 if not existing_ip.hostname_hint and obs.hostname_hint:
                     existing_ip.hostname_hint = obs.hostname_hint
+                existing_ip.observed_at = obs.observed_at
                 for src in obs.sources:
                     if src not in existing_ip.sources:
                         existing_ip.sources.append(src)
@@ -283,6 +338,13 @@ def _merge_observations(raw: list[DiscoveredDevice]) -> list[DiscoveredDevice]:
     for ip_addr, obs in no_mac_by_ip.items():
         if ip_addr in ip_to_mac:
             target = by_mac[ip_to_mac[ip_addr]]
+            if (
+                target.ip == ip_addr
+                and target.observed_at
+                and obs.observed_at
+                and obs.observed_at > target.observed_at
+            ):
+                target.observed_at = obs.observed_at
             if not target.hostname_hint and obs.hostname_hint:
                 target.hostname_hint = obs.hostname_hint
             for src in obs.sources:
@@ -300,6 +362,7 @@ def collect_snapshot_observations(
     *,
     snapshot_root: Path,
     subnet: ipaddress.IPv4Network,
+    captured_at: datetime,
 ) -> tuple[list[DiscoveredDevice], list[str]]:
     """Collect active DHCP leases and neighbor/ARP entries from a pulled snapshot."""
     collected: list[DiscoveredDevice] = []
@@ -320,7 +383,9 @@ def collect_snapshot_observations(
                     lease_path.read_text(encoding="utf-8", errors="replace")
                 )
                 for lease in leases.values():
-                    if lease.binding_state != "active":
+                    if lease.binding_state != "active" or not _lease_is_current(
+                        lease.ends, captured_at
+                    ):
                         continue
                     addr = _in_subnet(lease.ip, subnet)
                     mac = _valid_mac(lease.mac)
@@ -334,20 +399,25 @@ def collect_snapshot_observations(
                             )
                         )
                 break
+        else:
+            warnings.append(f"[{server_name}] DHCP lease snapshot is missing.")
 
         # 2. Neighbor table (neighbors.json or neighbors.txt)
         neigh_json = diag_dir / "neighbors.json"
         neigh_txt = diag_dir / "neighbors.txt"
         if neigh_json.is_file():
             try:
+                content = neigh_json.read_text(encoding="utf-8", errors="replace")
+                if not content.lstrip().startswith("["):
+                    raise ValueError("expected a JSON array")
                 collected.extend(
                     parse_ip_neigh_json(
-                        neigh_json.read_text(encoding="utf-8", errors="replace"),
+                        content,
                         subnet=subnet,
                         source_label=f"neigh:{server_name}",
                     )
                 )
-            except json.JSONDecodeError as exc:
+            except ValueError as exc:
                 warnings.append(f"[{server_name}] Could not parse neighbors.json: {exc}")
         elif neigh_txt.is_file():
             collected.extend(
@@ -358,6 +428,11 @@ def collect_snapshot_observations(
                 )
             )
 
+        else:
+            warnings.append(f"[{server_name}] Neighbor table snapshot is missing.")
+
+    for obs in collected:
+        obs.observed_at = captured_at
     return collected, warnings
 
 
@@ -401,10 +476,12 @@ def reconcile_discovery(
     dry_run: bool = False,
     mark_offline: bool = True,
     now: datetime | None = None,
+    absence_at: datetime | None = None,
 ) -> DiscoveryReport:
     """Reconcile multi-source LAN observations safely against inventory."""
-    now_iso = (now or datetime.now(UTC)).replace(microsecond=0).isoformat()
-    merged = _merge_observations(observations)
+    run_at = (now or datetime.now(UTC)).astimezone(UTC)
+    checked_at = absence_at or run_at
+    merged = _merge_observations(observations, run_at)
     report = DiscoveryReport(
         snapshot_id=snapshot_id,
         dry_run=dry_run,
@@ -417,6 +494,8 @@ def reconcile_discovery(
     retired_by_mac: dict[str, HostEntry] = {}
     existing_names: set[tuple[str, str]] = {(h.hostname, h.zone) for h in inventory.hosts}
     fixed_ips: set[ipaddress.IPv4Address] = set()
+    subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr)
+    lan_host_ids: set[int] = set()
 
     for host in inventory.hosts:
         if host.status == "retired":
@@ -426,6 +505,8 @@ def reconcile_discovery(
         if host.mac:
             by_mac[host.mac] = host
         if host.ip is not None:
+            if host.ip in subnet:
+                lan_host_ids.add(id(host))
             by_ip[host.ip] = host
             if host.mode in ("static", "reserved"):
                 fixed_ips.add(host.ip)
@@ -435,6 +516,8 @@ def reconcile_discovery(
     seen_hosts: set[int] = set()
 
     for obs in merged:
+        seen_at = obs.observed_at or run_at
+        seen_iso = seen_at.isoformat()
         matched: HostEntry | None = None
         if obs.mac is not None and obs.mac in by_mac:
             matched = by_mac[obs.mac]
@@ -443,6 +526,18 @@ def reconcile_discovery(
             # Only match by IP alone if observation has no MAC or existing static host lacks a MAC.
             if obs.mac is None or candidate.mac is None:
                 matched = candidate
+
+        if matched is not None and seen_at <= _last_discovery(matched):
+            seen_hosts.add(id(matched))
+            continue
+        previous_holder = dynamic_by_ip.get(obs.ip)
+        if (
+            previous_holder is not None
+            and previous_holder is not matched
+            and seen_at <= _last_discovery(previous_holder)
+        ):
+            seen_hosts.add(id(previous_holder))
+            continue
 
         if matched is None:
             if obs.mac is not None and obs.mac in retired_by_mac:
@@ -500,7 +595,8 @@ def reconcile_discovery(
                 mode="dynamic",
                 status="pending",
                 room=room,
-                last_seen=now_iso,
+                last_seen=seen_iso,
+                last_discovery_at=seen_iso,
                 source="discover",
             )
             inventory.hosts.append(entry)
@@ -521,7 +617,8 @@ def reconcile_discovery(
             continue
 
         seen_hosts.add(id(matched))
-        matched.last_seen = now_iso
+        matched.last_seen = seen_iso
+        matched.last_discovery_at = seen_iso
 
         if matched.mac is None and obs.mac is not None and obs.mac not in by_mac:
             matched.mac = obs.mac
@@ -583,10 +680,16 @@ def reconcile_discovery(
                     )
                 )
 
-    if mark_offline:
+    if mark_offline and any(obs.ip in subnet for obs in merged):
         for host in inventory.hosts:
-            if host.status == "active" and id(host) not in seen_hosts:
+            if (
+                host.status == "active"
+                and id(host) in lan_host_ids
+                and id(host) not in seen_hosts
+                and checked_at > _last_discovery(host)
+            ):
                 host.status = "offline"
+                host.last_discovery_at = checked_at.isoformat()
                 report.changes.append(
                     DiscoveryChange(
                         action="marked_offline",
@@ -618,9 +721,20 @@ def discover_workspace(
     inventory = load_inventory(inv_dir)
 
     subnet = ipaddress.IPv4Network(inventory.network.subnet_cidr, strict=False)
-    observations, warnings = collect_snapshot_observations(
-        config, snapshot_root=snapshot_root, subnet=subnet
-    )
+    captured_at = _snapshot_capture_time(snapshot_root)
+    if captured_at is None:
+        observations: list[DiscoveredDevice] = []
+        warnings = ["Could not determine snapshot capture time."]
+    else:
+        observations, warnings = collect_snapshot_observations(
+            config, snapshot_root=snapshot_root, subnet=subnet, captured_at=captured_at
+        )
+
+    if mark_offline and (warnings or not observations):
+        warnings.append(
+            "Offline detection skipped because snapshot observations are incomplete or empty."
+        )
+        mark_offline = False
 
     if scan:
         scan_fn = scanner or run_nmap_ping_scan
@@ -633,6 +747,7 @@ def discover_workspace(
         dry_run=dry_run,
         mark_offline=mark_offline,
         now=now,
+        absence_at=captured_at,
     )
     report.warnings.extend(warnings)
 

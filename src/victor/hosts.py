@@ -209,10 +209,10 @@ def assign_host(
     """Update room, IP, MAC, or mode for an existing host."""
     host = find_host(inventory, hostname, zone=zone)
     if host.status == "retired":
-        raise HostOperationError(
-            f"Host '{host.hostname}' is retired; promote or re-add it before assigning."
-        )
+        raise HostOperationError(f"Cannot assign changes to retired host '{host.hostname}'.")
 
+    original = host
+    host = original.model_copy()
     warnings: list[str] = []
     overflow = False
 
@@ -225,7 +225,7 @@ def assign_host(
     if mac is not None:
         temp = HostEntry(hostname=host.hostname, zone=host.zone, mac=mac, mode="dynamic")
         for other in inventory.hosts:
-            if other is not host and other.status != "retired" and other.mac == temp.mac:
+            if other is not original and other.status != "retired" and other.mac == temp.mac:
                 raise HostOperationError(
                     f"MAC {temp.mac} is already assigned to '{other.hostname}'."
                 )
@@ -240,14 +240,16 @@ def assign_host(
     if ip is not None:
         warnings.extend(
             _validate_candidate_ip(
-                inventory, ip, mode=host.mode, exclude_host=host, reserved_ips=reserved_ips
+                inventory, ip, mode=host.mode, exclude_host=original, reserved_ips=reserved_ips
             )
         )
-        _release_dynamic_ip_holders(inventory, ip, mode=host.mode, exclude_host=host)
         host.ip = ip
     elif auto_ip:
+        allocation_inventory = inventory.model_copy(
+            update={"hosts": [host if entry is original else entry for entry in inventory.hosts]}
+        )
         alloc = suggest_next_ip(
-            inventory,
+            allocation_inventory,
             room_id=host.room,
             zone=host.zone,
             reserved_ips=reserved_ips,
@@ -270,7 +272,14 @@ def assign_host(
     if host.mode == "reserved" and host.status == "active" and host.mac is None:
         raise HostOperationError(f"Active reserved host '{host.hostname}' requires a MAC address.")
 
-    return HostMutationResult(host=host, overflow=overflow, warnings=tuple(warnings))
+    if ip is not None:
+        _release_dynamic_ip_holders(inventory, ip, mode=host.mode, exclude_host=original)
+    original.room = host.room
+    original.mac = host.mac
+    original.mode = host.mode
+    original.description = host.description
+    original.ip = host.ip
+    return HostMutationResult(host=original, overflow=overflow, warnings=tuple(warnings))
 
 
 def promote_host(
@@ -292,8 +301,9 @@ def promote_host(
     if target_room is not None and target_room not in inventory.rooms:
         raise HostOperationError(f"Unknown room '{target_room}'.")
 
-    host.mode = mode
-    host.status = "active"
+    if mode == "reserved" and host.mac is None:
+        raise HostOperationError(f"Active reserved host '{host.hostname}' requires a MAC address.")
+
     need_auto_ip = ip is None and (
         host.ip is None or (room is not None and target_room != host.room)
     )
@@ -304,7 +314,7 @@ def promote_host(
                 need_auto_ip = True
                 break
 
-    return assign_host(
+    result = assign_host(
         inventory,
         hostname=host.hostname,
         zone=host.zone,
@@ -314,6 +324,8 @@ def promote_host(
         mode=mode,
         reserved_ips=reserved_ips,
     )
+    host.status = "active"
+    return result
 
 
 def retire_host(

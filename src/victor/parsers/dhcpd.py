@@ -562,8 +562,11 @@ def parse_dhcpd_leases(content: str) -> dict[str, DhcpLease]:
                     lease.client_hostname = words[1]
                 elif head == "starts" and len(words) >= 4:
                     lease.starts = f"{words[2]} {words[3]}"
-                elif head == "ends" and len(words) >= 4:
-                    lease.ends = f"{words[2]} {words[3]}"
+                elif head == "ends" and len(words) >= 2:
+                    if words[1].lower() in ("never", "epoch"):
+                        lease.ends = " ".join(words[1:])
+                    elif len(words) >= 4:
+                        lease.ends = f"{words[2]} {words[3]}"
             leases[ip] = lease
         else:
             i += 1

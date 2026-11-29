@@ -146,7 +146,8 @@ victor discover            # or add --scan for active nmap sweep, --keep-active 
 ```
 
 - Unknown devices are added with `status: pending` (never immediately altering static configs).
-- Unseen `active` hosts transition to `status: offline` and **keep their reserved IPs**.
+- Unseen active hosts with an IP on the main LAN can transition to `offline` when the snapshot contains observations and both leases and neighbor tables are available from every configured server. They keep their reserved IPs. Routed hosts retain their status when unseen.
+- Lease and neighbor observations use the snapshot capture time, and an active scan uses its own observation time. Expired leases are ignored, and older observations cannot override a more recent discovery decision.
 - Promote or retire `pending` hosts explicitly:
 
 ```bash
@@ -169,6 +170,8 @@ victor build --require-validation  # Require every BIND9 and DHCP syntax check.
 ```
 
 > **Important (`named.conf` & zone `$INCLUDE` flattening):** `victor build` renders `/etc/named.conf` wholesale from Victor's modeled options, `acl`/`logging`/`controls`/`statistics-channels`/`dnssec-policy` blocks, DDNS & rndc key includes, and `victor-zones.conf` include. Other unmodeled top-level statements (such as `managed-keys`, `server`, or custom SLES `/etc/named.conf.include` directives) are not preserved, and imported zone `$INCLUDE` records are flattened inline into generated master zone files (dropping `$INCLUDE` directives while leaving old server include files untouched and unused after deploy). For legacy `K*.key` DNSSEC includes skipped during `victor pull`, migrate to `dnssec-policy` and update records in `inventory/network.yaml` rather than editing old include files on the host — always inspect `victor deploy --dry-run` carefully before applying.
+
+Use a dedicated build output directory, or choose an output path whose server directories are already tracked in Victor’s build manifest. Victor refuses to replace server directories containing unowned files.
 
 On macOS, start an initialized Podman VM with `podman machine start` and check connectivity with `podman info` before running container validation.
 

@@ -368,6 +368,7 @@ class HostEntry(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     description: str = ""
     last_seen: str | None = None
+    last_discovery_at: str | None = None
     source: str | None = None
 
     @field_validator("zone")

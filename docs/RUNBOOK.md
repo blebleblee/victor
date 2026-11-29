@@ -81,7 +81,9 @@ sudo journalctl -u named.service -n 50 --no-pager
 
 Victor creates a timestamped backup under `/var/backups/victor/<deploy_id>/` on each server it prepares to change. Dry runs, cancelled previews, and unchanged servers skipped by deploy create no backup.
 
-If automatic rollback fails, use the build manifest and deployment report to identify the affected servers, target paths, and DDNS zones.
+A live deployment holds a lock at `/var/backups/victor/.deploy-lock` on each selected server. If a process or connection died and left the lock behind, check that no deployment or recovery is running before removing the empty lock directory with `sudo rmdir /var/backups/victor/.deploy-lock`.
+
+If automatic rollback fails, use the build manifest and deployment report to identify the affected servers, target paths, and DDNS zones. Rollback leaves a zone file in place if re-freezing its zone fails.
 
 1. Record the current authoritative SOA serial for each affected zone. On the primary, freeze existing DDNS zones with `rndc freeze <zone>` before replacing their files.
 2. On each affected server, restore all backed-up target files to their original paths, including the zone configuration include, master zone files, and DHCP sysconfig where present. Preserve ownership and permissions. Use the manifest and backup contents to identify and remove targets created by the failed deployment.

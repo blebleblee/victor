@@ -526,9 +526,17 @@ def test_deploy_unvalidated_build_requires_explicit_flag_and_confirm_sees_splice
     assert any("live-client" in txt for txt in seen_diffs)
 
 
-def test_deploy_rollback_and_cleanup_continue_after_timeout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("already_existed", [False, True])
+def test_deploy_rollback_and_cleanup_continue_after_timeout(
+    tmp_path: Path, already_existed: bool
+) -> None:
     _build_sample(tmp_path)
     transports: dict[str, FakeDeployTransport] = {}
+    zone_path = "/var/lib/named/master/home.arpa.zone"
+    live_zone = (
+        b"$ORIGIN home.arpa.\n$TTL 86400\n"
+        b"@ IN SOA ns1.home.arpa. admin.home.arpa. (2026112400 3600 900 604800 86400)\n"
+    )
 
     class _TimeoutRollbackTransport(FakeDeployTransport):
         def run(self, command: str, *, sudo: bool = False) -> CommandResult:
@@ -559,6 +567,8 @@ def test_deploy_rollback_and_cleanup_continue_after_timeout(tmp_path: Path) -> N
             },
             fail_smoke_dig=(srv.role == "primary"),
         )
+        if already_existed and srv.role == "primary":
+            tr.files[zone_path] = live_zone
         transports[srv.role] = tr
         return tr
 
@@ -574,8 +584,13 @@ def test_deploy_rollback_and_cleanup_continue_after_timeout(tmp_path: Path) -> N
     assert report.servers["secondary"].rolled_back is True
     assert transports["secondary"].files["/etc/named.conf"] == b"// original named\n"
     assert transports["primary"].files["/etc/named.conf"] == b"// original named\n"
-    # Other frozen zones on primary still got thawed despite lab.home.arpa thaw timing out
-    assert any("rndc thaw home.arpa" in c for c in transports["primary"].commands)
+    primary = transports["primary"]
+    assert primary.files[zone_path] != live_zone
+    assert sum("rndc thaw home.arpa" in c for c in primary.commands) == 1
+    assert sum("rndc thaw 0.168.192.in-addr.arpa" in c for c in primary.commands) == 2
+    assert any(
+        f"Rollback left {zone_path} in place" in w for w in report.servers["primary"].warnings
+    )
     assert any("timed out" in w for w in report.servers["primary"].warnings)
     assert transports["primary"].closed and transports["secondary"].closed
 
@@ -1258,3 +1273,28 @@ def test_deploy_thaws_previously_frozen_zone_when_later_freeze_fails(
     assert "sudo -n rndc thaw home.arpa" in primary.commands
     assert all(tr.closed for tr in transports.values())
     assert all("/etc/named.conf" not in tr.files for tr in transports.values())
+
+
+def test_deploy_releases_owned_locks_on_contention(tmp_path: Path) -> None:
+    _build_sample(tmp_path)
+    transports: dict[str, FakeDeployTransport] = {}
+
+    def factory(server: ServerConfig) -> RemoteTransport:
+        transport = FakeDeployTransport(
+            server,
+            fail_command_prefix=(
+                "mkdir -p /var/backups/victor && mkdir " if server.role == "primary" else None
+            ),
+        )
+        transports[server.role] = transport
+        return transport
+
+    with pytest.raises(DeployError, match="Could not acquire deploy lock"):
+        deploy_workspace(_config(), base_dir=tmp_path, auto_approve=True, transport_factory=factory)
+
+    assert any(
+        "rmdir /var/backups/victor/.deploy-lock" in c for c in transports["secondary"].commands
+    )
+    assert not any("rmdir " in c for c in transports["primary"].commands)
+    assert all(tr.closed for tr in transports.values())
+    assert all(not tr.files for tr in transports.values())

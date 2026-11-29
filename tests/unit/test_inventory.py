@@ -342,3 +342,44 @@ def test_extra_zone_allocation_rooms_and_reserved_server_ips() -> None:
 
     summary = compute_subnet_summary(inv, reserved_ips=[ipaddress.IPv4Address("192.168.0.2")])
     assert summary.assigned_host_ips == 1  # vm1 in 192.168.50/24 does not reduce 192.168.0/23 count
+
+
+def test_failed_host_edits_preserve_inventory() -> None:
+    inventory = Inventory(
+        network=NetworkInventory(subnet_cidr="192.168.0.0/23"),
+        hosts=[
+            HostEntry(hostname="pending", mode="dynamic", status="pending"),
+            HostEntry(
+                hostname="claimed",
+                mode="dynamic",
+                ip=ipaddress.IPv4Address("192.168.0.42"),
+                status="active",
+            ),
+        ],
+    )
+    original = inventory.model_copy(deep=True)
+    with pytest.raises(HostOperationError):
+        assign_host(
+            inventory,
+            hostname="pending",
+            description="new",
+            ip=ipaddress.IPv4Address("10.0.0.3"),
+        )
+    assert inventory == original
+
+    with pytest.raises(HostOperationError):
+        promote_host(
+            inventory,
+            hostname="pending",
+            ip=ipaddress.IPv4Address("192.168.0.42"),
+        )
+    assert inventory == original
+
+    with pytest.raises(HostOperationError):
+        promote_host(
+            inventory,
+            hostname="pending",
+            mode="static",
+            ip=ipaddress.IPv4Address("10.0.0.3"),
+        )
+    assert inventory == original
