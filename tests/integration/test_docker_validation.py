@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import ipaddress
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
-from victor.build import build_configs
+from victor.build import _find_container_runtime, build_configs
 from victor.config import HypervisorZoneConfig, VictorConfig
 from victor.inventory import (
     DhcpServiceSettings,
@@ -23,24 +21,11 @@ from victor.inventory import (
 )
 
 
-def _docker_available() -> bool:
-    docker_bin = shutil.which("docker")
-    if docker_bin is None:
-        return False
-    probe = subprocess.run(
-        [docker_bin, "info", "--format", "{{.ServerVersion}}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return probe.returncode == 0
-
-
 @pytest.mark.integration
 def test_docker_named_checkconf_checkzone_and_dhcpd_t(tmp_path: Path) -> None:
     """Validate real generated BIND9 and dhcpd configs inside official containers."""
-    if not _docker_available():
-        pytest.skip("Docker daemon is not running; skipping container validation.")
+    if _find_container_runtime() is None:
+        pytest.skip("Neither Podman nor Docker is available for container validation.")
 
     cfg = VictorConfig.model_validate(
         {
@@ -84,7 +69,7 @@ def test_docker_named_checkconf_checkzone_and_dhcpd_t(tmp_path: Path) -> None:
 
     manifest = build_configs(cfg, base_dir=tmp_path, validate=True, require_validation=True)
     docker_passes = [
-        v for v in manifest.validations if v.backend == "docker" and v.status == "pass"
+        v for v in manifest.validations if v.backend in ("podman", "docker") and v.status == "pass"
     ]
     assert docker_passes
 
@@ -92,8 +77,8 @@ def test_docker_named_checkconf_checkzone_and_dhcpd_t(tmp_path: Path) -> None:
 @pytest.mark.integration
 def test_docker_validates_dnssec_policy_and_extra_hypervisor_zones(tmp_path: Path) -> None:
     """Validate dnssec-policy, inline-signing, extra_zones, and routed PTRs in containers."""
-    if not _docker_available():
-        pytest.skip("Docker daemon is not running; skipping container validation.")
+    if _find_container_runtime() is None:
+        pytest.skip("Neither Podman nor Docker is available for container validation.")
 
     cfg = VictorConfig.model_validate(
         {
@@ -178,6 +163,6 @@ def test_docker_validates_dnssec_policy_and_extra_hypervisor_zones(tmp_path: Pat
 
     manifest = build_configs(cfg, base_dir=tmp_path, validate=True, require_validation=True)
     docker_passes = [
-        v for v in manifest.validations if v.backend == "docker" and v.status == "pass"
+        v for v in manifest.validations if v.backend in ("podman", "docker") and v.status == "pass"
     ]
     assert docker_passes

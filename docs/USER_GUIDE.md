@@ -11,7 +11,7 @@ This guide walks through setting up **Victor** for a dual-server SLES 15 homelab
 ### Workstation
 - Python 3.12+ (or [`uv`](https://docs.astral.sh/uv/))
 - `git` and `ssh` (`~/.ssh/config` supports `HostName`, `Port`, `User`, `IdentityFile`, and `ProxyCommand`; `ProxyJump` and `Include` are not parsed by Paramiko). Host keys must exist in `~/.ssh/known_hosts` unless `strict_host_key_checking: false` is set in `victor.yaml`.
-- Optional: `docker` (for container validation during `victor build`) and `nmap` (for `victor discover --scan`)
+- Optional: Podman or Docker (for container validation during `victor build`; Victor prefers a reachable Podman runtime) and `nmap` (for `victor discover --scan`)
 
 ### Target SLES 15 Servers (Primary & Secondary NUC)
 If Victor connects as a non-root SSH user with `use_sudo: true`:
@@ -165,10 +165,12 @@ Always run `victor pull` before rebuilding so `victor build` computes monotonic 
 
 ```bash
 victor pull
-victor build               # add --require-validation to fail if native/Docker validators are unavailable
+victor build --require-validation  # Require every BIND9 and DHCP syntax check.
 ```
 
 > **Important (`named.conf` & zone `$INCLUDE` flattening):** `victor build` renders `/etc/named.conf` wholesale from Victor's modeled options, `acl`/`logging`/`controls`/`statistics-channels`/`dnssec-policy` blocks, DDNS & rndc key includes, and `victor-zones.conf` include. Other unmodeled top-level statements (such as `managed-keys`, `server`, or custom SLES `/etc/named.conf.include` directives) are not preserved, and imported zone `$INCLUDE` records are flattened inline into generated master zone files (dropping `$INCLUDE` directives while leaving old server include files untouched and unused after deploy). For legacy `K*.key` DNSSEC includes skipped during `victor pull`, migrate to `dnssec-policy` and update records in `inventory/network.yaml` rather than editing old include files on the host — always inspect `victor deploy --dry-run` carefully before applying.
+
+On macOS, start an initialized Podman VM with `podman machine start` and check connectivity with `podman info` before running container validation.
 
 Preview diffs against the live servers, then deploy with automatic backup (including on-host primary key backups to `<backup_dir>/keys/`), pre-flight validation, `rndc freeze/thaw` (BIND9 re-signs `inline-signing` zones automatically on thaw/reload), smoke tests, and auto-rollback:
 
@@ -179,6 +181,6 @@ victor deploy
 
 Useful deploy flags:
 - `--force-reload`: back up, reload `named.service`, and restart `dhcpd.service` even if no files changed.
-- `--allow-unvalidated`: deploy a build marked unvalidated (`victor build --no-validate` or skipped local/Docker validators; blocked by default).
+- `--allow-unvalidated`: deploy a build marked unvalidated (`victor build --no-validate` or skipped validators using local tools, Podman, or Docker; blocked by default).
 - `--smoke-domain <domain>`: override the domain queried via `dig` for the AdGuard upstream smoke test (default `.`).
 - `--no-freeze` **(DANGEROUS)**: skips `rndc freeze`/`thaw` around DDNS zones. Unflushed `.jnl` leases can be lost and overwriting an active journal file can desynchronize BIND9. Use only when DDNS is not actively writing.

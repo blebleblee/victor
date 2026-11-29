@@ -79,20 +79,15 @@ sudo journalctl -u named.service -n 50 --no-pager
 
 ## 5. Inspecting & Manually Restoring a Deployment Backup
 
-Every `victor deploy` run creates a timestamped backup under `/var/backups/victor/<deploy_id>/` on each target server before modifying any live file.
+Victor creates a timestamped backup under `/var/backups/victor/<deploy_id>/` on each server it prepares to change. Dry runs, cancelled previews, and unchanged servers skipped by deploy create no backup.
 
-If `victor deploy` triggers automatic rollback, it restores those files and reloads `named.service` and `dhcpd.service`. To inspect or manually restore a backup on a server:
+If automatic rollback fails, use the build manifest and deployment report to identify the affected servers, target paths, and DDNS zones.
 
-```bash
-ls -la /var/backups/victor/
-# Example manual restore for deploy ID 20261124T190100Z:
-sudo cp -a /var/backups/victor/20261124T190100Z/etc/named.conf /etc/named.conf
-sudo cp -a /var/backups/victor/20261124T190100Z/etc/dhcpd.conf /etc/dhcpd.conf
-sudo named-checkconf /etc/named.conf
-sudo dhcpd -t -cf /etc/dhcpd.conf
-sudo systemctl reload-or-restart named.service
-sudo systemctl restart dhcpd.service
-```
+1. Record the current authoritative SOA serial for each affected zone. On the primary, freeze existing DDNS zones with `rndc freeze <zone>` before replacing their files.
+2. On each affected server, restore all backed-up target files to their original paths, including the zone configuration include, master zone files, and DHCP sysconfig where present. Preserve ownership and permissions. Use the manifest and backup contents to identify and remove targets created by the failed deployment.
+3. Give restored primary zone files an SOA serial newer than the serial served during the failed deployment so secondaries transfer the restored records.
+4. Validate with `named-checkconf`, `named-checkzone` for each restored primary zone, and `dhcpd -t -cf <dhcpd.conf>`. After validation, thaw each frozen zone with `rndc thaw <zone>`, reload or restart BIND, and restart DHCP. Use the service names configured for each server.
+5. Query each server directly for authoritative SOA answers and confirm secondary serials catch up. Check service status and DHCP logs.
 
 ---
 

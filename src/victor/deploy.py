@@ -172,10 +172,13 @@ def _load_verified_manifest_targets(
         )
 
     manifest = BuildManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-    if not manifest.validation_passed and not allow_unvalidated:
+    if not allow_unvalidated and (
+        not manifest.validation_passed or manifest.missing_native_checks()
+    ):
         raise DeployError(
-            "Build manifest is unvalidated (--no-validate or missing local/Docker validators); "
-            "re-run 'victor build' (with Docker or bind9/dhcpd tools) or pass --allow-unvalidated."
+            "Build manifest is unvalidated because one or more build-time checks were skipped. "
+            "Re-run 'victor build' with local tools, Podman, or Docker, "
+            "or pass --allow-unvalidated."
         )
     if any(v.status == "fail" for v in manifest.validations):
         raise DeployError("Build manifest contains failed validations; refusing to deploy.")
@@ -599,6 +602,7 @@ def _run_smoke_checks(
     config: VictorConfig,
     smoke_zones: list[str],
     smoke_domain: str,
+    expected_serials: dict[str, int],
     secondary_retry_delays: tuple[float, ...] = (0.5, 1.0, 2.0, 3.0, 4.0),
 ) -> list[SmokeCheckResult]:
     checks: list[SmokeCheckResult] = []
@@ -631,9 +635,27 @@ def _run_smoke_checks(
             if delay > 0:
                 time.sleep(delay)
             soa_res = transport.run(
-                f"dig @127.0.0.1 {shlex.quote(domain)} SOA +short +time=2 +tries=1"
+                f"dig @127.0.0.1 {shlex.quote(domain)} SOA "
+                "+norecurse +noall +comments +answer +time=2 +tries=1"
             )
-            soa_ok = soa_res.returncode == 0 and bool(soa_res.stdout.strip())
+            expected = expected_serials.get(domain)
+            authoritative = re.search(r"^;; flags: [^;]*\baa\b", soa_res.stdout, re.MULTILINE)
+            serials = {
+                int(fields[6])
+                for line in soa_res.stdout.splitlines()
+                if len(fields := line.split()) == 11
+                and fields[0].lower().rstrip(".") == domain.lower().rstrip(".")
+                and fields[2:4] == ["IN", "SOA"]
+                and fields[6].isascii()
+                and fields[6].isdigit()
+            }
+            soa_ok = (
+                soa_res.returncode == 0
+                and authoritative is not None
+                and len(serials) == 1
+                # Inline signing can advance the served serial beyond the unsigned file.
+                and (expected is None or (next(iter(serials)) - expected) % (1 << 32) < (1 << 31))
+            )
             if soa_ok:
                 break
         checks.append(
@@ -937,9 +959,9 @@ def _freeze_and_refresh_primary(
     managed_hostnames: set[str],
     deployed_serials: dict[str, int],
     srv_res: ServerDeployResult,
-) -> tuple[list[str], list[tuple[str, bytes]], bool]:
+    frozen_zones: list[str],
+) -> tuple[list[tuple[str, bytes]], bool]:
     """Freeze DDNS zones and re-splice if live files drifted since Phase 1 preview."""
-    frozen_zones: list[str] = []
     if freeze_ddns and srv_cfg.role == "primary":
         for zone in ddns_zones:
             fr_res = transport.run(f"rndc freeze {shlex.quote(zone)}", sudo=True)
@@ -947,11 +969,18 @@ def _freeze_and_refresh_primary(
                 frozen_zones.append(zone)
             else:
                 detail = (fr_res.stderr or fr_res.stdout).strip() or f"exit {fr_res.returncode}"
-                srv_res.warnings.append(f"rndc freeze '{zone}' skipped/warn: {detail}")
+                had_live_file = any(
+                    _zone_origin_from_path(path) == zone and (srv_name, path) in preview_live_files
+                    for path, _ in raw_targets
+                    if path.endswith(".zone")
+                )
+                missing_zone = detail.lower() == "rndc: 'freeze' failed: not found"
+                if had_live_file or not missing_zone:
+                    raise DeployError(f"[{srv_name}] Failed to freeze DDNS zone '{zone}': {detail}")
         srv_res.frozen_zones = list(frozen_zones)
 
     if srv_cfg.role != "primary" or not frozen_zones:
-        return frozen_zones, current_payloads, True
+        return current_payloads, True
 
     refreshed_payloads: list[tuple[str, bytes]] = []
     updated_diffs: list[FileDiff] = []
@@ -1004,7 +1033,7 @@ def _freeze_and_refresh_primary(
     approved = True
     if updated_diffs and not auto_approve and confirm_callback is not None:
         approved = confirm_callback(updated_diffs)
-    return frozen_zones, refreshed_payloads, approved
+    return refreshed_payloads, approved
 
 
 def _backup_stage_and_validate_server(
@@ -1168,7 +1197,7 @@ def deploy_workspace(
     transport_factory: TransportFactory | None = None,
     now: datetime | None = None,
 ) -> DeployReport:
-    """Deploy generated BIND9 & ISC DHCP configs atomically with auto-rollback."""
+    """Deploy staged BIND9 and ISC DHCP configs with automatic rollback."""
     gen_root = generated_dir or (base_dir / config.workspace.generated_dir)
     inv_dir = inventory_dir_path(config, base_dir)
     loaded_inv = load_inventory(inv_dir) if inventory_exists(inv_dir) else None
@@ -1253,7 +1282,8 @@ def deploy_workspace(
             srv_cfg = config.servers[srv_name]
             tr = transports[srv_name]
             srv_res = report.servers[srv_name]
-            frozen_zones, refreshed, still_ok = _freeze_and_refresh_primary(
+            frozen_by_server[srv_name] = []
+            refreshed, still_ok = _freeze_and_refresh_primary(
                 srv_name=srv_name,
                 srv_cfg=srv_cfg,
                 transport=tr,
@@ -1267,8 +1297,8 @@ def deploy_workspace(
                 managed_hostnames=managed_hostnames,
                 deployed_serials=deployed_serials,
                 srv_res=srv_res,
+                frozen_zones=frozen_by_server[srv_name],
             )
-            frozen_by_server[srv_name] = frozen_zones
             thawed_by_server[srv_name] = []
             final_payloads[srv_name] = refreshed
             if not still_ok:
@@ -1289,8 +1319,13 @@ def deploy_workspace(
             )
             backups_by_server[srv_name] = (backup_dir, backed_up, created)
 
+        expected_serials = (
+            deployed_serials
+            if any(config.servers[name].role == "primary" for name in ordered_names)
+            else {}
+        )
         smoke_zones: list[str] = list(config.network.all_forward_zones())
-        for z in ddns_zones:
+        for z in (*ddns_zones, *deployed_serials):
             if z not in smoke_zones:
                 smoke_zones.append(z)
 
@@ -1317,6 +1352,7 @@ def deploy_workspace(
                     config=config,
                     smoke_zones=smoke_zones,
                     smoke_domain=smoke_domain,
+                    expected_serials=expected_serials,
                 )
                 report.servers[srv_name].smoke_checks = checks
                 failed = [c for c in checks if not c.passed]

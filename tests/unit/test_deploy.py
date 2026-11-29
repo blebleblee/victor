@@ -29,6 +29,11 @@ from victor.parsers.bind import parse_zone_file
 from victor.transport import CommandResult, RemoteTransport
 
 
+@pytest.fixture(autouse=True)
+def skip_smoke_retry_delays(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("victor.deploy.time.sleep", lambda _seconds: None)
+
+
 class FakeDeployTransport(RemoteTransport):
     """In-memory SSH/SFTP simulator supporting backup, staging, swap, and rollback."""
 
@@ -49,6 +54,7 @@ class FakeDeployTransport(RemoteTransport):
         self.commands: list[str] = []
         self.stage_counter = 0
         self.closed = False
+        self.transfer_source: FakeDeployTransport | None = None
 
     def run(self, command: str, *, sudo: bool = False) -> CommandResult:
         full = f"sudo -n {command}" if (sudo and self.server.use_sudo) else command
@@ -98,12 +104,22 @@ class FakeDeployTransport(RemoteTransport):
         if command.startswith("dig @127.0.0.1"):
             if self.fail_smoke_dig:
                 return CommandResult(full, 9, "", "connection timed out")
-            return CommandResult(
-                full,
-                0,
-                "ns1.home.arpa. hostmaster.home.arpa. 2026112401 10800 900 604800 86400\n",
-                "",
-            )
+            domain, query_type = shlex.split(command)[2:4]
+            if query_type == "SOA":
+                path = f"/var/lib/named/master/{domain}.zone"
+                source = self.transfer_source or self
+                data = source.files.get(path)
+                soa = parse_zone_file(data.decode(), origin=domain).soa if data else None
+                serial = soa.serial if soa else 2026112401
+                return CommandResult(
+                    full,
+                    0,
+                    f";; flags: qr aa; QUERY: 1, ANSWER: 1\n"
+                    f"{domain}. 86400 IN SOA ns1.home.arpa. hostmaster.home.arpa. "
+                    f"{serial} 10800 900 604800 86400\n",
+                    "",
+                )
+            return CommandResult(full, 0, "ns.example.\n", "")
 
         return CommandResult(full, 0, "", "")
 
@@ -174,7 +190,7 @@ def _build_sample(tmp_path: Path) -> None:
     with patch(
         "victor.build.shutil.which",
         side_effect=lambda name: (
-            f"/usr/sbin/{name}" if name in ("named-checkconf", "dhcpd") else None
+            f"/usr/sbin/{name}" if name in ("named-checkconf", "named-checkzone", "dhcpd") else None
         ),
     ):
         build_configs(
@@ -245,6 +261,8 @@ def test_deploy_full_success_freezes_reverse_zones_and_splices_live_ddns(tmp_pat
             files["/var/lib/named/master/1.168.192.in-addr.arpa.zone"] = live_rev
         tr = FakeDeployTransport(srv, files=files)
         transports[srv.role] = tr
+        if srv.role == "primary":
+            transports["secondary"].transfer_source = tr
         return tr
 
     report = deploy_workspace(
@@ -480,11 +498,17 @@ def test_deploy_unvalidated_build_requires_explicit_flag_and_confirm_sees_splice
         b"            IN DHCID ( AABB )\n"
     )
 
+    transports: dict[str, FakeDeployTransport] = {}
+
     def factory(srv: ServerConfig) -> RemoteTransport:
         files = {"/etc/named.conf": b"// old\n", "/etc/dhcpd.conf": b"# old\n"}
         if srv.role == "primary":
             files["/var/lib/named/master/home.arpa.zone"] = live_zone
-        return FakeDeployTransport(srv, files=files)
+        tr = FakeDeployTransport(srv, files=files)
+        transports[srv.role] = tr
+        if srv.role == "primary":
+            transports["secondary"].transfer_source = tr
+        return tr
 
     def _confirm(diffs: list[Any]) -> bool:
         for d in diffs:
@@ -739,6 +763,8 @@ def test_deploy_backs_up_primary_keys_and_smokes_extra_zones(tmp_path: Path) -> 
             files["/var/lib/named/Khome.arpa.+013+12345.private"] = b"KEY"
         tr = FakeDeployTransport(srv, files=files)
         transports[srv.role] = tr
+        if srv.role == "primary":
+            transports["secondary"].transfer_source = tr
         return tr
 
     report = deploy_workspace(
@@ -805,6 +831,8 @@ def test_deploy_bumps_non_ddns_zone_serial_above_live(tmp_path: Path) -> None:
             files["/var/lib/named/master/lab.home.arpa.zone"] = live_lab
         tr = FakeDeployTransport(srv, files=files)
         transports[srv.role] = tr
+        if srv.role == "primary":
+            transports["secondary"].transfer_source = tr
         return tr
 
     report = deploy_workspace(
@@ -840,6 +868,8 @@ def test_deploy_no_freeze_still_splices_preserves_serial_and_warns(tmp_path: Pat
             files["/var/lib/named/master/home.arpa.zone"] = live_zone
         tr = FakeDeployTransport(srv, files=files)
         transports[srv.role] = tr
+        if srv.role == "primary":
+            transports["secondary"].transfer_source = tr
         return tr
 
     report = deploy_workspace(
@@ -902,10 +932,8 @@ def test_deploy_keyboard_interrupt_during_swap_rolls_back(tmp_path: Path) -> Non
 
 
 def test_deploy_retries_secondary_smoke_and_stages_external_key_includes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr("victor.deploy.time.sleep", lambda _secs: None)
-
     inv = Inventory(
         network=NetworkInventory(
             subnet_cidr="192.168.0.0/23",
@@ -941,7 +969,10 @@ def test_deploy_retries_secondary_smoke_and_stages_external_key_includes(
             ):
                 sec_soa_calls += 1
                 if sec_soa_calls <= 2:
-                    return CommandResult(command, 9, "", "timed out waiting for AXFR")
+                    result = super().run(command, sudo=sudo)
+                    fields = result.stdout.splitlines()[1].split()
+                    fields[6] = str(int(fields[6]) - 1)
+                    return CommandResult(command, 0, ";; flags: qr aa;\n" + " ".join(fields), "")
             return super().run(command, sudo=sudo)
 
     def factory(srv: ServerConfig) -> RemoteTransport:
@@ -950,6 +981,8 @@ def test_deploy_retries_secondary_smoke_and_stages_external_key_includes(
             files={"/etc/named.conf": b"// old\n", "/etc/dhcpd.conf": b"# old\n"},
         )
         transports[srv.role] = tr
+        if srv.role == "primary":
+            transports["secondary"].transfer_source = tr
         return tr
 
     report = deploy_workspace(
@@ -1180,6 +1213,8 @@ def test_deploy_preserves_live_ddns_records_from_zone_include(tmp_path: Path) ->
             files["/srv/named-custom/ddns-extra.inc"] = live_inc
         tr = FakeDeployTransport(srv, files=files)
         transports[srv.role] = tr
+        if srv.role == "primary":
+            transports["secondary"].transfer_source = tr
         return tr
 
     report = deploy_workspace(
@@ -1193,3 +1228,33 @@ def test_deploy_preserves_live_ddns_records_from_zone_include(tmp_path: Path) ->
     deployed = transports["primary"].files["/var/lib/named/master/home.arpa.zone"].decode("utf-8")
     assert "guest-dyn.home.arpa." in deployed
     assert "192.168.1.155" in deployed
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_deploy_thaws_previously_frozen_zone_when_later_freeze_fails(
+    tmp_path: Path, interrupted: bool
+) -> None:
+    _build_sample(tmp_path)
+    transports: dict[str, FakeDeployTransport] = {}
+
+    class FailingFreeze(FakeDeployTransport):
+        def run(self, command: str, *, sudo: bool = False) -> CommandResult:
+            if command == "rndc freeze lab.home.arpa":
+                if interrupted:
+                    raise KeyboardInterrupt()
+                return CommandResult(command, 1, "", "permission denied")
+            return super().run(command, sudo=sudo)
+
+    def factory(server: ServerConfig) -> RemoteTransport:
+        tr = FailingFreeze(server)
+        transports[server.role] = tr
+        return tr
+
+    with pytest.raises(KeyboardInterrupt if interrupted else DeployError):
+        deploy_workspace(_config(), base_dir=tmp_path, auto_approve=True, transport_factory=factory)
+
+    primary = transports["primary"]
+    assert "sudo -n rndc freeze home.arpa" in primary.commands
+    assert "sudo -n rndc thaw home.arpa" in primary.commands
+    assert all(tr.closed for tr in transports.values())
+    assert all("/etc/named.conf" not in tr.files for tr in transports.values())

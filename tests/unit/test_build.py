@@ -245,6 +245,29 @@ def test_build_require_validation_fails_when_no_validators_available(
         )
 
 
+def test_partial_validation_marks_build_unvalidated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_inventory(tmp_path)
+    monkeypatch.setattr(
+        "victor.build.shutil.which",
+        lambda name: "/usr/bin/named-checkconf" if name == "named-checkconf" else None,
+    )
+
+    def runner(
+        cmd: list[str], *, stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    manifest = build_configs(_config(), base_dir=tmp_path, runner=runner)
+    assert not manifest.validation_passed
+    assert any(
+        check.name == "dhcpd -t" and check.status == "skipped" for check in manifest.validations
+    )
+    with pytest.raises(BuildError, match="dhcpd -t"):
+        build_configs(_config(), base_dir=tmp_path, runner=runner, require_validation=True)
+
+
 def test_failed_build_leaves_generated_dir_clean_and_preserves_midfile_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

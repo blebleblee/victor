@@ -7,6 +7,7 @@ import io
 import ipaddress
 import json
 import os
+import platform
 import posixpath
 import re
 import shlex
@@ -50,13 +51,25 @@ from victor.parsers.bind import (
 )
 from victor.parsers.dhcpd import parse_dhcpd_conf
 
+_ARM64 = platform.machine().lower() in {"arm64", "aarch64"}
+
 DEFAULT_BIND9_IMAGE = os.environ.get(
     "VICTOR_BIND9_IMAGE",
-    "internetsystemsconsortium/bind9@sha256:1ffb29c718ee2540c5643c1e8166629a07bbd505f99107baae535e9f86eb7eef",
+    "docker.io/ubuntu/bind9@sha256:235359759caf79a19890352961db1798dc81c46da2f528ec801c6a92fc09d1a4"
+    if _ARM64
+    else (
+        "docker.io/internetsystemsconsortium/bind9@"
+        "sha256:1ffb29c718ee2540c5643c1e8166629a07bbd505f99107baae535e9f86eb7eef"
+    ),
 )
 DEFAULT_DHCPD_IMAGE = os.environ.get(
     "VICTOR_DHCPD_IMAGE",
-    "networkboot/dhcpd@sha256:e99bbfbd6fb2f7e19fa4ce18aeebea02ab6377d6e909adc2b303a694edfb7219",
+    "docker.io/networkboot/dhcpd@sha256:6cc763e52a0a3a202d5e3980bb53749d7d4a19e1473a1b8c8f0a3072e1c1981d"
+    if _ARM64
+    else (
+        "docker.io/networkboot/dhcpd@"
+        "sha256:e99bbfbd6fb2f7e19fa4ce18aeebea02ab6377d6e909adc2b303a694edfb7219"
+    ),
 )
 
 
@@ -86,7 +99,7 @@ class ValidationCheckResult(BaseModel):
 
     name: str
     server: str
-    backend: Literal["self", "local", "docker"]
+    backend: Literal["self", "local", "podman", "docker"]
     status: Literal["pass", "fail", "skipped"]
     detail: str
 
@@ -106,6 +119,22 @@ class BuildManifest(BaseModel):
     files: list[GeneratedFileInfo] = Field(default_factory=list)
     validations: list[ValidationCheckResult] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+    def missing_native_checks(self) -> list[tuple[str, str]]:
+        required = {
+            (file.server, check) for file in self.files for check in ("named-checkconf", "dhcpd -t")
+        }
+        required.update(
+            (file.server, f"named-checkzone.{posixpath.basename(file.remote_path)[:-5]}")
+            for file in self.files
+            if file.remote_path.endswith(".zone")
+        )
+        passed = {
+            (check.server, check.name)
+            for check in self.validations
+            if check.backend != "self" and check.status == "pass"
+        }
+        return sorted(required - passed)
 
 
 def compute_build_input_hashes(config: VictorConfig, inventory: Inventory) -> tuple[str, str]:
@@ -654,6 +683,16 @@ def _rewrite_paths_for_local_check(
     return named_path, dhcpd_path
 
 
+def _find_container_runtime(
+    runner: LocalCommandRunner = _default_runner,
+) -> tuple[str, Literal["podman", "docker"]] | None:
+    for name in ("podman", "docker"):
+        executable = shutil.which(name)
+        if executable and runner([executable, "info"]).returncode == 0:
+            return executable, name
+    return None
+
+
 def _run_native_or_docker_validators(
     *,
     config: VictorConfig,
@@ -663,31 +702,15 @@ def _run_native_or_docker_validators(
     bind9_image: str,
     dhcpd_image: str,
 ) -> list[ValidationCheckResult]:
-    """Validate generated files with local named-checkconf/dhcpd or Docker containers."""
+    """Validate generated files with local named-checkconf/dhcpd or Podman/Docker containers."""
     results: list[ValidationCheckResult] = []
     local_named = shutil.which("named-checkconf")
     local_checkzone = shutil.which("named-checkzone")
     local_dhcpd = shutil.which("dhcpd")
 
-    docker_bin = shutil.which("docker")
-    docker_ok = False
-    if docker_bin is not None:
-        probe = runner([docker_bin, "info", "--format", "{{.ServerVersion}}"])
-        docker_ok = probe.returncode == 0
-
-    if not local_named and not local_dhcpd and not docker_ok:
-        results.append(
-            ValidationCheckResult(
-                name="native.validators",
-                server="cluster",
-                backend="local",
-                status="skipped",
-                detail=(
-                    "Neither local bind9/dhcpd tools nor a running Docker daemon are available."
-                ),
-            )
-        )
-        return results
+    runtime = _find_container_runtime(runner)
+    container_backend: Literal["podman", "docker"]
+    container_bin, container_backend = runtime if runtime else (None, "docker")
 
     with tempfile.TemporaryDirectory(prefix="victor-validate-") as tmp_str:
         tmp_root = Path(tmp_str)
@@ -718,7 +741,7 @@ def _run_native_or_docker_validators(
             # 1. named-checkconf & named-checkzone
             stage_tar: bytes | None = None
             if (not local_named or (server_cfg.role == "primary" and not local_checkzone)) and (
-                docker_ok and docker_bin is not None
+                container_bin is not None
             ):
                 stage_tar = _build_stage_tar(srv_stage)
 
@@ -738,9 +761,9 @@ def _run_native_or_docker_validators(
                         detail=(proc.stderr or proc.stdout).strip() or "OK",
                     )
                 )
-            elif docker_ok and docker_bin is not None:
+            elif container_bin is not None:
                 cmd = [
-                    docker_bin,
+                    container_bin,
                     "run",
                     "--rm",
                     "-i",
@@ -760,7 +783,7 @@ def _run_native_or_docker_validators(
                     ValidationCheckResult(
                         name="named-checkconf",
                         server=server_name,
-                        backend="docker",
+                        backend=container_backend,
                         status="pass" if proc.returncode == 0 else "fail",
                         detail=(proc.stderr or proc.stdout).strip() or "OK",
                     )
@@ -782,11 +805,11 @@ def _run_native_or_docker_validators(
                                     detail=(proc.stdout or proc.stderr).strip() or "OK",
                                 )
                             )
-                        elif docker_ok and docker_bin is not None:
+                        elif container_bin is not None:
                             rel_zone = z_file.relative_to(srv_stage).as_posix()
                             proc = runner(
                                 [
-                                    docker_bin,
+                                    container_bin,
                                     "run",
                                     "--rm",
                                     "-i",
@@ -807,7 +830,7 @@ def _run_native_or_docker_validators(
                                 ValidationCheckResult(
                                     name=f"named-checkzone.{zone_origin}",
                                     server=server_name,
-                                    backend="docker",
+                                    backend=container_backend,
                                     status="pass" if proc.returncode == 0 else "fail",
                                     detail=(proc.stdout or proc.stderr).strip() or "OK",
                                 )
@@ -829,7 +852,7 @@ def _run_native_or_docker_validators(
                         detail=(proc.stderr or proc.stdout).strip() or "OK",
                     )
                 )
-            elif docker_ok and docker_bin is not None:
+            elif container_bin is not None:
                 dhcp_entries: list[tuple[str, bytes]] = []
                 if dhcpd_stage_path.is_file():
                     dhcp_entries.append(
@@ -842,7 +865,7 @@ def _run_native_or_docker_validators(
                         dhcp_entries.append((key_inc.lstrip("/"), staged_key.read_bytes()))
                 dhcp_tar = _build_files_tar(dhcp_entries)
                 docker_cmd = [
-                    docker_bin,
+                    container_bin,
                     "run",
                     "--rm",
                     "-i",
@@ -860,7 +883,7 @@ def _run_native_or_docker_validators(
                     ValidationCheckResult(
                         name="dhcpd -t",
                         server=server_name,
-                        backend="docker",
+                        backend=container_backend,
                         status="pass" if proc.returncode == 0 else "fail",
                         detail=(proc.stderr or proc.stdout).strip() or "OK",
                     )
@@ -885,6 +908,9 @@ def build_configs(
     now: datetime | None = None,
 ) -> BuildManifest:
     """Render primary/secondary BIND9 & ISC DHCP configs and run validators."""
+
+    if require_validation and not validate:
+        raise BuildError("--require-validation cannot be combined with --no-validate.")
     inv_dir = inventory_dir_path(config, base_dir)
     inventory = load_inventory(inv_dir)
     target_dir = output_dir or (base_dir / config.workspace.generated_dir)
@@ -1392,21 +1418,25 @@ def build_configs(
             if failures:
                 summary = "; ".join(f"[{v.server}:{v.name}] {v.detail}" for v in failures)
                 raise BuildError(f"Generated config validation failed: {summary}")
-            native_passes = [
-                v
-                for v in manifest.validations
-                if v.backend in ("local", "docker") and v.status == "pass"
-            ]
-            if require_validation and not native_passes:
-                raise BuildError(
-                    "Validation was required (--require-validation), "
-                    "but no local or Docker bind9/dhcpd validators ran."
+            skipped = manifest.missing_native_checks()
+            manifest.validations.extend(
+                ValidationCheckResult(
+                    name=name,
+                    server=server,
+                    backend="local",
+                    status="skipped",
+                    detail="Required local validator or usable container runtime unavailable.",
                 )
-            manifest.validation_passed = bool(native_passes)
-            if not native_passes:
+                for server, name in skipped
+            )
+            manifest.validation_passed = not skipped
+            if skipped:
+                names = ", ".join(f"{server}:{name}" for server, name in skipped)
+                detail = f"Required validators did not run: {names}."
+                if require_validation:
+                    raise BuildError(f"Validation was required (--require-validation). {detail}")
                 manifest.warnings.append(
-                    "No local or Docker bind9/dhcpd validators ran; build marked unvalidated "
-                    "(deploy requires --allow-unvalidated)."
+                    f"{detail} Build marked unvalidated. Deploy requires --allow-unvalidated."
                 )
 
         (stage_build_dir / "build-manifest.json").write_text(

@@ -85,6 +85,7 @@ def check_local_tools() -> list[ToolCheck]:
     specs = [
         ("git", True, ["--version"]),
         ("ssh", True, ["-V"]),
+        ("podman", False, ["--version"]),
         ("docker", False, ["--version"]),
         ("nmap", False, ["--version"]),
     ]
@@ -1147,13 +1148,13 @@ def build(
     ] = False,
     no_validate: Annotated[
         bool,
-        typer.Option("--no-validate", help="Skip self-audit and local/Docker validators."),
+        typer.Option("--no-validate", help="Skip self-audit and native syntax validators."),
     ] = False,
     require_validation: Annotated[
         bool,
         typer.Option(
             "--require-validation",
-            help="Fail if local or Docker bind9/dhcpd validators cannot run.",
+            help="Require all BIND9 and DHCP checks via local tools, Podman, or Docker.",
         ),
     ] = False,
     json_output: Annotated[
@@ -1282,7 +1283,7 @@ def deploy(
         bool,
         typer.Option(
             "--allow-unvalidated",
-            help="Allow deploying builds created with --no-validate.",
+            help="Allow builds that skipped one or more build-time validation checks.",
         ),
     ] = False,
     smoke_domain: Annotated[
@@ -1294,7 +1295,7 @@ def deploy(
         typer.Option("--json", help="Emit machine-readable JSON deploy report."),
     ] = False,
 ) -> None:
-    """Atomically deploy generated BIND9 & ISC DHCP configs over SSH with rollback."""
+    """Deploy staged BIND9 and ISC DHCP configs over SSH with rollback."""
     cfg_path = config.resolve()
     try:
         cfg = load_config(cfg_path)
