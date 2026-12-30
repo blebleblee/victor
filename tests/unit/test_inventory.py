@@ -383,3 +383,52 @@ def test_failed_host_edits_preserve_inventory() -> None:
             ip=ipaddress.IPv4Address("10.0.0.3"),
         )
     assert inventory == original
+
+
+def test_dhcp_disabled_hosts_are_retired_and_skip_address_checks() -> None:
+    inv = _sample_inventory()
+    off = HostEntry(
+        hostname="workstation-off",
+        ip=ipaddress.IPv4Address("192.168.0.20"),
+        mac="aa:bb:cc:dd:ee:01",
+        status="retired",
+        dhcp_disabled="OFF-20261216",
+    )
+    # Same address and MAC as the active host: allowed for a switched-off reservation.
+    Inventory(network=inv.network, rooms=inv.rooms, hosts=[inv.hosts[0], off])
+    with pytest.raises(ValueError, match="must be 'retired'"):
+        HostEntry(hostname="x", mac="aa:bb:cc:dd:ee:09", dhcp_disabled="OFF")
+    with pytest.raises(ValueError, match="no MAC"):
+        HostEntry(hostname="x", status="retired", dhcp_disabled="OFF")
+    with pytest.raises(ValueError, match="without whitespace"):
+        HostEntry(hostname="x", mac="aa:bb:cc:dd:ee:09", status="retired", dhcp_disabled="O FF")
+
+
+def test_retire_refuses_switched_off_host_and_hash_sees_the_tag() -> None:
+    from victor.build import compute_build_input_hashes
+    from victor.config import VictorConfig
+
+    inv = _sample_inventory()
+    off = HostEntry(
+        hostname="oldtv",
+        mac="aa:bb:cc:dd:ee:05",
+        mode="dynamic",
+        status="retired",
+        dhcp_disabled="OFF",
+        dhcp_statements=["always-broadcast on"],
+    )
+    full = Inventory(network=inv.network, rooms=inv.rooms, hosts=[inv.hosts[0], off])
+    with pytest.raises(HostOperationError, match="switched-off"):
+        retire_host(full, hostname="oldtv")
+    cfg = VictorConfig.model_validate(
+        {
+            "network": {"subnet_cidr": "192.168.0.0/23"},
+            "servers": {"primary": {"role": "primary", "host": "192.168.0.2"}},
+        }
+    )
+    base = compute_build_input_hashes(cfg, inv)[1]
+    with_off = compute_build_input_hashes(cfg, full)[1]
+    retagged = full.model_copy(
+        update={"hosts": [inv.hosts[0], off.model_copy(update={"dhcp_disabled": "GONE"})]}
+    )
+    assert len({base, with_off, compute_build_input_hashes(cfg, retagged)[1]}) == 3

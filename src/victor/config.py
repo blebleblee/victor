@@ -136,6 +136,24 @@ class NetworkPolicy(BaseModel):
     lab_domain: str = Field(default="lab.home.arpa")
     ddns_zones: list[str] = Field(default_factory=list)
     extra_zones: list[HypervisorZoneConfig] = Field(default_factory=list)
+    import_live_design: bool = Field(
+        default=False,
+        description="On import, read each server's BIND options, zone statements and unmanaged "
+        "zones, and the DHCP options, PXE rules, ports and lab subnets into network.yaml; build "
+        "then renders them from the templates (ADR 0005). A carry_live_* setting wins over it.",
+    )
+    carry_live_dhcpd_conf: bool = Field(
+        default=False,
+        description="On import, copy each server's live dhcpd.conf (without host blocks) to "
+        "inventory/carried/; build writes it unchanged and puts the host reservations into "
+        "paths.dhcpd_include, which the carried file must include.",
+    )
+    carry_live_named_conf: bool = Field(
+        default=False,
+        description="On import, copy each server's live named.conf, its include files and the data "
+        "files of unmanaged zones to inventory/carried/; build then writes them unchanged instead "
+        "of victor's named.conf templates (and refuses when a managed zone is not declared there).",
+    )
 
     @field_validator("subnet_cidr")
     @classmethod

@@ -3,7 +3,12 @@
 zone "{{ zone.name }}" IN {
 {% if role == "primary" %}
     type master;
-    file "master/{{ zone.filename }}";
+    file "{{ zone.path }}";
+{% if zone_statements %}
+{% for stmt in zone_statements %}
+    {{ stmt }}
+{% endfor %}
+{% else %}
 {% if secondary_ips %}
     allow-transfer { {% for ip in secondary_ips %}{{ ip }}; {% endfor %}};
     also-notify { {% for ip in secondary_ips %}{{ ip }}; {% endfor %}};
@@ -17,6 +22,7 @@ zone "{{ zone.name }}" IN {
     allow-update { 127.0.0.1; {{ primary_ip }};{% for ip in secondary_ips %} {{ ip }};{% endfor %} };
 {% endif %}
 {% endif %}
+{% endif %}
 {% if zone.key_directory %}
     key-directory "{{ zone.key_directory }}";
 {% endif %}
@@ -26,11 +32,20 @@ zone "{{ zone.name }}" IN {
 {% if zone.inline_signing %}
     inline-signing yes;
 {% endif %}
+{% if zone.checkds %}
+    checkds {{ zone.checkds }};
+{% endif %}
 {% else %}
     type slave;
     file "slave/{{ zone.filename }}";
+{% if zone_statements %}
+{% for stmt in zone_statements %}
+    {{ stmt }}
+{% endfor %}
+{% else %}
     masters { {{ primary_ip }}; };
     allow-transfer { none; };
+{% endif %}
 {% endif %}
 };
 

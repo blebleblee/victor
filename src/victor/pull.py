@@ -22,6 +22,7 @@ from victor.config import (
 )
 from victor.parsers.bind import (
     extract_zone_includes,
+    named_zone_is_dynamic,
     parse_named_conf,
     resolve_bind_zone_path,
     resolve_zone_include_candidates,
@@ -220,6 +221,41 @@ def _collect_remote_targets(
     return ordered
 
 
+def _live_dynamic_zones(
+    transport: RemoteTransport, server: ServerConfig, warnings: list[str]
+) -> list[str]:
+    """Zones the live named.conf (and its includes) makes dynamic, read without side effects.
+
+    `allow-update` (other than `none`) or `update-policy` means named keeps a journal and may
+    rewrite the zone file, so pull must freeze the zone before reading it (ADR 0002).
+    """
+
+    def _load(remote: str) -> str | None:
+        if _should_skip_remote_file(remote) or not transport.file_exists(remote):
+            return None
+        return transport.read_bytes(remote).decode("utf-8", errors="replace")
+
+    try:
+        text = _load(server.paths.named_conf)
+        if text is None:
+            return []
+        parsed = parse_named_conf(text, source_path=server.paths.named_conf, file_loader=_load)
+    except (OSError, paramiko.SSHException) as exc:
+        warnings.append(f"Could not read {server.paths.named_conf} to find dynamic zones: {exc}")
+        return []
+    zones = [
+        *parsed.zones.values(),
+        *(z for vz in parsed.view_zones.values() for z in vz.values()),
+    ]
+    dynamic: list[str] = []
+    for z in zones:
+        if z.zone_type in ("master", "primary") and named_zone_is_dynamic(z):
+            name = z.name.rstrip(".")
+            if name not in dynamic:
+                dynamic.append(name)
+    return dynamic
+
+
 def _pull_single_server(
     *,
     server_name: str,
@@ -235,7 +271,14 @@ def _pull_single_server(
         host=server.host,
     )
 
-    zones_to_freeze = ddns_zones if (freeze_ddns and server.role == "primary") else []
+    zones_to_freeze: list[str] = []
+    if freeze_ddns and server.role == "primary":
+        zones_to_freeze = [z.rstrip(".") for z in ddns_zones]
+        zones_to_freeze.extend(
+            z
+            for z in _live_dynamic_zones(transport, server, snapshot.warnings)
+            if z not in zones_to_freeze
+        )
     frozen_zones: list[str] = []
 
     try:
@@ -490,6 +533,15 @@ def _is_secret_key_path(remote_path: str) -> bool:
     return is_secret_key_path(remote_path)
 
 
+def _mkdirs_private(root: Path, target: Path) -> None:
+    """Create `target` below `root`, every new directory `0700` (not the umask default)."""
+    for directory in [*reversed(target.relative_to(root).parents), target.relative_to(root)]:
+        path = root / directory
+        if not path.is_dir():
+            path.mkdir(mode=0o700)
+        path.chmod(0o700)
+
+
 def backup_dnssec_keys(
     config: VictorConfig,
     *,
@@ -543,7 +595,7 @@ def backup_dnssec_keys(
                     res.warnings.append(f"[{srv_name}] Could not read {remote_path}: {exc}")
                     continue
                 dest = backup_dir / srv_name / remote_path.lstrip("/")
-                dest.parent.mkdir(parents=True, exist_ok=True)
+                _mkdirs_private(backup_dir, dest.parent)
                 dest.write_bytes(data)
                 dest.chmod(0o600)
                 res.files_saved += 1

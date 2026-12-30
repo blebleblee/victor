@@ -26,7 +26,7 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 - **YAML Source of Truth & Bootstrap Import:** Parse pulled configs into a clean, schema-validated YAML inventory (zones, rooms/IP blocks, hosts, reservations, dynamic pools, service settings).
 - **Room & `/23` IP Allocator:** Soft per-room IP blocks within the shared `/23` subnet, overlap detection, overflow warnings, and smart next-free-IP assignment.
 - **Multi-Source LAN Discovery & Reconciliation:** Combine `dhcpd.leases`, server ARP/`ip neigh`, and optional active scan (`nmap`/ARP) into safe lifecycle states (`pending`, `active`, `offline`, `retired`) — **never auto-deleting offline hosts**.
-- **Deterministic Template Generation:** Render clean primary and secondary `named` configs, main + `lab` + reverse (`PTR`) zone files, and primary/secondary `dhcpd.conf`.
+- **Deterministic Template Generation:** Render clean primary and secondary `named` configs, main + `lab` + reverse (`PTR`) zone files, and primary/secondary `dhcpd.conf`. Optionally carry the live `named.conf` and `dhcpd.conf` verbatim and render only zones and reservations, so adoption starts from a zero diff.
 - **Staged Deploy & Rollback:** `--dry-run` diff preview, server-side backup, SFTP upload, remote validation, safe `rndc freeze` / zone swap / `rndc thaw` for DDNS zones, service reload/restart, DNS smoke test (`dig`), and automatic rollback on failure.
 
 ### Explicit Non-Goals (For Now)
@@ -77,3 +77,5 @@ Managing a dual-server homelab network (primary server + secondary NUC) running 
 7. **Slice 6 (Done):** `victor deploy` staged SSH upload, `rndc freeze/thaw`, smoke tests, and automatic rollback.
 8. **Slice 7 (Done):** Hardening, SLES 15 RPM/release packaging, user guide, and troubleshooting runbook.
 9. **Slices A–C (Done):** `dhcpd.conf` `include` & FQDN zone import, BIND9 `dnssec-policy`/`inline-signing` support + `victor backup-keys`, and separate `lab` / hypervisor `extra_zones` with routed subnets, parent `NS` delegations, and multi-zone `/24` PTR generation.
+10. **Slice D (Done):** Faithful takeover of a live setup: `carry_live_named_conf` / `carry_live_dhcpd_conf` carry unmodeled server config verbatim ([ADR 0004](adr/0004-carry-live-config-verbatim.md)), DHCP-registered (`dns: ddns`) hosts, per-host TTL/PTR, SOA timers and zone file names, verbatim dhcpd host statements. Import + build reproduce the live configuration of both servers with no differences.
+11. **Slice E (Done):** `import_live_design` (default off) reads the live BIND options, zone statements, unmanaged zones, DHCP options, PXE rules and lab subnets into `network.yaml`, so the templates render them ([ADR 0005](adr/0005-import-live-design.md)).

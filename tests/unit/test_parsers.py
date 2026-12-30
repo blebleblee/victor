@@ -488,3 +488,66 @@ def test_parse_dhcpd_conf_global_option_routers() -> None:
     parsed = parse_dhcpd_conf(conf)
     assert parsed.routers == ["192.168.0.1"]
     assert parsed.subnets[0].routers == []
+
+
+def test_parse_dhcpd_switched_off_host_comment_lines() -> None:
+    hosts_text = """#########################################
+# Template:
+# host \t\t\t{ hardware ethernet ; option host-name ""; fixed-address 192.168.2; }
+#########################################
+### room 192.168.0.50-59
+host tv \t\t{ hardware ethernet aa:bb:cc:00:00:50; fixed-address 192.168.0.50; }   # owner
+#OFF-20261216 host oldtv \t{ hardware ethernet AA:BB:CC:00:00:51; fixed-address 192.168.0.51;}
+# host plain { hardware ethernet aa:bb:cc:00:00:52; fixed-address 192.168.0.52; }   # note
+#OFF host nofixed { hardware ethernet aa:bb:cc:00:00:53; always-broadcast on; }
+#OFF host open { hardware ethernet aa:bb:cc:00:00:54; fixed-address 192.168.0.54;
+#OFF host twice { hardware ethernet aa:bb:cc:00:00:55; } host x { }
+#OFFhost glued { hardware ethernet aa:bb:cc:00:00:56; }
+# a comment that mentions host tv { nothing }
+#OFF host nested { group { } hardware ethernet aa:bb:cc:00:00:57; }
+"""
+    parsed = parse_dhcpd_conf(
+        'include "/etc/dhcpd.static";\n',
+        file_loader=lambda path: hosts_text if path == "/etc/dhcpd.static" else None,
+    )
+    assert [h.name for h in parsed.hosts] == ["tv"]
+    off = {h.name: h for h in parsed.disabled_hosts}
+    # Not taken: the template (no name), an unclosed block, two statements, a tag glued to
+    # `host`, prose, a nested block.
+    assert list(off) == ["oldtv", "plain", "nofixed"]
+    assert off["oldtv"].disabled_tag == "OFF-20261216"
+    assert off["oldtv"].mac == "aa:bb:cc:00:00:51"
+    assert off["oldtv"].fixed_addresses == ["192.168.0.51"]
+    assert off["oldtv"].statements == []
+    assert off["oldtv"].source_file == "/etc/dhcpd.static"
+    assert off["plain"].disabled_tag == ""
+    assert off["nofixed"].fixed_addresses == [] and off["nofixed"].disabled_tag == "OFF"
+    assert off["nofixed"].statements == ["always-broadcast on"]
+
+
+def test_parse_dhcpd_switched_off_look_alikes_are_reported() -> None:
+    lines = [
+        '# host \t\t\t{ hardware ethernet ; option host-name ""; fixed-address 192.168.2; }',
+        "#OFF HOST upper { hardware ethernet aa:bb:cc:00:00:40; fixed-address 192.168.0.40; }",
+        "# OFF host spaced { hardware ethernet aa:bb:cc:00:00:41; }",
+        "#OFF host multi { hardware ethernet aa:bb:cc:00:00:42;",
+        "#OFF host two { hardware ethernet aa:bb:cc:00:00:43; } host y { }",
+        "#OFF host after { hardware ethernet aa:bb:cc:00:00:44; } fixed",
+        '#OFF host "quoted" { hardware ethernet aa:bb:cc:00:00:45; }',
+        "#OFF host nomac { fixed-address 192.168.0.46; }",
+        "#OFF\u00a0host nbsp { hardware ethernet aa:bb:cc:00:00:47; }",
+        '#OFF host semi { hardware ethernet aa:bb:cc:00:00:48; option x "a;b}"; }',
+        "# host names below are free text",
+    ]
+    parsed = parse_dhcpd_conf("\n".join(lines) + "\n", source_path="/etc/dhcpd.static")
+    assert [(h.name, h.disabled_tag) for h in parsed.disabled_hosts] == [("upper", "OFF")]
+    assert parsed.skipped_disabled_hosts == [
+        "/etc/dhcpd.static:3: not `#<tag> host NAME { ... }` (tag glued to `host` or not one word)",
+        "/etc/dhcpd.static:4: not one complete single-line `{ ... }` block",
+        "/etc/dhcpd.static:5: not one complete single-line `{ ... }` block",
+        "/etc/dhcpd.static:6: text after the closing `}`",
+        "/etc/dhcpd.static:7: no plain host name before `{`",
+        "/etc/dhcpd.static:8: no valid `hardware ethernet` address",
+        "/etc/dhcpd.static:9: not `#<tag> host NAME { ... }` (tag glued to `host` or not one word)",
+        "/etc/dhcpd.static:10: a quoted string holds `;`, `{` or `}`",
+    ]

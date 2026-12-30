@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import posixpath
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -34,6 +35,9 @@ class DhcpPool(BaseModel):
 
     failover_peer: str | None = None
     ranges: list[tuple[str, str]] = Field(default_factory=list)
+    statements: list[str] = Field(
+        default_factory=list, description="Every statement except `failover peer` and `range`."
+    )
 
 
 class DhcpSubnet(BaseModel):
@@ -44,6 +48,9 @@ class DhcpSubnet(BaseModel):
     cidr: str
     routers: list[str] = Field(default_factory=list)
     pools: list[DhcpPool] = Field(default_factory=list)
+    statements: list[str] = Field(
+        default_factory=list, description="Every statement except pools, ranges and hosts."
+    )
 
 
 class DhcpHostReservation(BaseModel):
@@ -55,6 +62,16 @@ class DhcpHostReservation(BaseModel):
     hostname: str | None = None
     ddns_hostname: str | None = None
     source_file: str | None = None
+    statements: list[str] = Field(
+        default_factory=list,
+        description="Every statement of the block except `hardware ethernet` and `fixed-address`, "
+        "in order, as written (strings quoted).",
+    )
+    disabled_tag: str | None = Field(
+        default=None,
+        description="Set for a switched-off reservation written as a comment line "
+        "`#<tag> host NAME { ... }`: the tag text right after `#` (may be empty).",
+    )
 
 
 class DhcpZoneUpdate(BaseModel):
@@ -74,9 +91,30 @@ class DhcpConfig(BaseModel):
     domain_name: str | None = None
     domain_name_servers: list[str] = Field(default_factory=list)
     routers: list[str] = Field(default_factory=list)
+    global_statements: list[str] = Field(
+        default_factory=list,
+        description="Top-level statements of dhcpd.conf itself that victor has no model for "
+        "(options, `if`/`elsif`/`else` blocks, classes), in order, as written.",
+    )
+    main_includes: list[str] = Field(
+        default_factory=list, description="Files that dhcpd.conf itself includes, in order."
+    )
+    unsupported_blocks: list[str] = Field(
+        default_factory=list, description="Top-level `group`/`shared-network` blocks."
+    )
     failover_peers: dict[str, DhcpFailoverPeer] = Field(default_factory=dict)
     subnets: list[DhcpSubnet] = Field(default_factory=list)
     hosts: list[DhcpHostReservation] = Field(default_factory=list)
+    disabled_hosts: list[DhcpHostReservation] = Field(
+        default_factory=list,
+        description="Switched-off reservations: comment lines `#<tag> host NAME { ... }` that "
+        "hold one complete host statement (ignored by dhcpd).",
+    )
+    skipped_disabled_hosts: list[str] = Field(
+        default_factory=list,
+        description="`<file>:<line>: <reason>` for comment lines that look like a host block "
+        "but are not kept as switched-off reservations.",
+    )
     zones: list[DhcpZoneUpdate] = Field(default_factory=list)
     keys: list[str] = Field(default_factory=list)
     key_includes: list[str] = Field(default_factory=list)
@@ -284,6 +322,43 @@ def _parse_failover_block(name: str, inner: list[_Token]) -> DhcpFailoverPeer:
     return peer
 
 
+def _format_stmt(stmt: list[_Token]) -> str:
+    """Re-render a statement's tokens (strings quoted, commas attached)."""
+    parts: list[str] = []
+    for tok in stmt:
+        if tok.kind == "comma" and parts:
+            parts[-1] += ","
+        elif tok.kind == "string":
+            parts.append(f'"{tok.value}"')
+        else:
+            parts.append(tok.value)
+    return " ".join(parts)
+
+
+def _format_statements(tokens: list[_Token], skip: frozenset[str] = frozenset()) -> list[str]:
+    """Re-render statements and nested blocks, one string each, leaving out heads in `skip`."""
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i].kind in ("semi", "rbrace"):
+            i += 1
+            continue
+        stmt, i = _read_stmt(tokens, i)
+        if i < len(tokens) and tokens[i].kind == "lbrace":
+            inner, i = _read_brace_block(tokens, i)
+            text = f"{_format_stmt(stmt)} {{ {' '.join(_format_statements(inner))} }}"
+        else:
+            text = f"{_format_stmt(stmt)};"
+        if stmt and stmt[0].value.lower() not in skip:
+            out.append(text)
+    return out
+
+
+# Top-level parts of dhcpd.conf that the inventory models itself.
+_MODELED_TOP_LEVEL = frozenset({"include", "failover", "zone", "subnet", "host", "key"})
+_UNSUPPORTED_TOP_LEVEL = frozenset({"group", "shared-network"})
+
+
 def _parse_host_block(name: str, inner: list[_Token], source_file: str) -> DhcpHostReservation:
     host = DhcpHostReservation(name=name, source_file=source_file)
     i = 0
@@ -296,13 +371,74 @@ def _parse_host_block(name: str, inner: list[_Token], source_file: str) -> DhcpH
         head = words[0].lower()
         if head == "hardware" and len(words) >= 3 and words[1].lower() == "ethernet":
             host.mac = normalize_mac(words[2])
-        elif head == "fixed-address" and len(words) >= 2:
+            continue
+        if head == "fixed-address" and len(words) >= 2:
             host.fixed_addresses.extend(words[1:])
-        elif head == "ddns-hostname" and len(words) >= 2:
+            continue
+        host.statements.append(_format_stmt(stmt))
+        if head == "ddns-hostname" and len(words) >= 2:
             host.ddns_hostname = words[1]
         elif head == "option" and len(words) >= 3 and words[1].lower() == "host-name":
             host.hostname = words[2]
     return host
+
+
+# `#<tag> host ...` or `# host ...`: a comment line whose remainder is a host statement. A
+# non-empty tag (non-space characters right after `#`) must be followed by spaces or tabs.
+_DISABLED_HOST_LINE_RE = re.compile(
+    r"^[ \t]*#(?:(?P<tag>\S+)[ \t]+|[ \t]*)(?P<body>(?i:host)[ \t].*)$"
+)
+# A comment line that looks like a host block (to warn when it is not kept).
+_LOOKS_LIKE_HOST_RE = re.compile(r"(?i)^\s*#.*\bhost\s+[^\s{]+\s*\{")
+_MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
+
+
+def _disabled_host_problem(
+    match: re.Match[str] | None, source_file: str
+) -> tuple[DhcpHostReservation | None, str]:
+    """Parse one candidate line: the reservation, or None and why it is not kept."""
+    if match is None:
+        return None, "not `#<tag> host NAME { ... }` (tag glued to `host` or not one word)"
+    tokens = _tokenize_dhcpd(match.group("body"))
+    if len(tokens) < 3 or tokens[1].kind != "word" or tokens[2].kind != "lbrace":
+        return None, "no plain host name before `{`"
+    kinds = [tok.kind for tok in tokens]
+    if kinds.count("lbrace") != 1 or kinds.count("rbrace") != 1:
+        return None, "not one complete single-line `{ ... }` block"
+    inner, end = _read_brace_block(tokens, 2)
+    if end != len(tokens):
+        return None, "text after the closing `}`"
+    if any(tok.kind == "string" and any(c in tok.value for c in ";{}") for tok in inner):
+        return None, "a quoted string holds `;`, `{` or `}`"
+    host = _parse_host_block(tokens[1].value, inner, source_file)
+    if host.mac is None or not _MAC_RE.match(host.mac):
+        return None, "no valid `hardware ethernet` address"
+    host.disabled_tag = match.group("tag") or ""
+    return host, ""
+
+
+def _scan_disabled_hosts(
+    text: str, source_file: str
+) -> tuple[list[DhcpHostReservation], list[str]]:
+    """Find switched-off reservations: comment lines holding one complete `host` statement.
+
+    The remainder of the line after `#` and an optional tag must be exactly one single-line
+    `host NAME { ... }` block (a trailing `# comment` is allowed) with a valid `hardware
+    ethernet` address. Returns the reservations and, for comment lines that look like a host
+    block but are not kept, `<file>:<line>: <reason>` notes. Other comments are ignored.
+    """
+    found: list[DhcpHostReservation] = []
+    skipped: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        match = _DISABLED_HOST_LINE_RE.match(line)
+        if match is None and not _LOOKS_LIKE_HOST_RE.match(line):
+            continue
+        host, reason = _disabled_host_problem(match, source_file)
+        if host is not None:
+            found.append(host)
+        elif _LOOKS_LIKE_HOST_RE.match(line):
+            skipped.append(f"{source_file}:{lineno}: {reason}")
+    return found, skipped
 
 
 def _parse_range_pair(words: list[str]) -> tuple[str, str] | None:
@@ -321,7 +457,7 @@ def _parse_range_pair(words: list[str]) -> tuple[str, str] | None:
 
 
 def _parse_pool_block(inner: list[_Token]) -> DhcpPool:
-    pool = DhcpPool()
+    pool = DhcpPool(statements=_format_statements(inner, frozenset({"failover", "range"})))
     i = 0
     n = len(inner)
     while i < n:
@@ -402,6 +538,8 @@ def parse_dhcpd_conf(
                             posixpath.join(posixpath.dirname(current_path), inc_raw)
                         )
                     )
+                    if current_path == source_path and inc_path not in config.main_includes:
+                        config.main_includes.append(inc_path)
                     if inc_path not in visited:
                         visited.add(inc_path)
                         inc_name = posixpath.basename(inc_path).lower()
@@ -412,6 +550,9 @@ def parse_dhcpd_conf(
                             config.missing_includes.append(inc_path)
                         else:
                             config.included_files.append(inc_path)
+                            off, off_skipped = _scan_disabled_hosts(loaded, inc_path)
+                            config.disabled_hosts.extend(off)
+                            config.skipped_disabled_hosts.extend(off_skipped)
                             _parse_block_tokens(
                                 _tokenize_dhcpd(loaded), inc_path, active_subnet=active_subnet
                             )
@@ -438,6 +579,7 @@ def parse_dhcpd_conf(
                     network=network,
                     netmask=netmask,
                     cidr=_compute_cidr(network, netmask),
+                    statements=_format_statements(inner, frozenset({"pool", "range", "host"})),
                 )
                 config.subnets.append(subnet)
                 _parse_block_tokens(inner, current_path, active_subnet=subnet)
@@ -529,7 +671,19 @@ def parse_dhcpd_conf(
                     else:
                         config.routers = words[2:]
 
-    _parse_block_tokens(_tokenize_dhcpd(content), source_path)
+    off, off_skipped = _scan_disabled_hosts(content, source_path)
+    config.disabled_hosts.extend(off)
+    config.skipped_disabled_hosts.extend(off_skipped)
+    main_tokens = _tokenize_dhcpd(content)
+    config.global_statements = _format_statements(
+        main_tokens, _MODELED_TOP_LEVEL | _UNSUPPORTED_TOP_LEVEL
+    )
+    config.unsupported_blocks = [
+        stmt.split(" {", 1)[0]
+        for stmt in _format_statements(main_tokens, _MODELED_TOP_LEVEL)
+        if stmt.split(" ", 1)[0].lower() in _UNSUPPORTED_TOP_LEVEL
+    ]
+    _parse_block_tokens(main_tokens, source_path)
     return config
 
 

@@ -680,7 +680,7 @@ servers:
     diag = snaps / snap_id / "primary" / "diagnostics"
     diag.mkdir(parents=True)
     (diag / "neighbors.json").write_text(
-        '[{"dst": "192.168.0.88", "lladdr": "04:cf:8c:cd:63:52", "state": ["REACHABLE"]}]',
+        '[{"dst": "192.168.0.88", "lladdr": "02:00:00:00:00:88", "state": ["REACHABLE"]}]',
         encoding="utf-8",
     )
     disc_table = runner.invoke(
@@ -690,8 +690,8 @@ servers:
     )
     assert disc_table.exit_code == 0
     assert "Dry-run mode" in disc_table.stdout
-    assert "unknown-cd6352" in disc_table.stdout
-    assert "04:cf:8c:cd:63:52" in disc_table.stdout
+    assert "unknown-000088" in disc_table.stdout
+    assert "02:00:00:00:00:88" in disc_table.stdout
     assert "💿" not in disc_table.stdout
 
 

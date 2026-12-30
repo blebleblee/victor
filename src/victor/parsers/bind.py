@@ -7,10 +7,13 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
 FileLoader = Callable[[str], str | None]
+CheckDs = Literal["yes", "no", "explicit"]
+_CHECKDS: dict[str, CheckDs] = {"yes": "yes", "no": "no", "explicit": "explicit"}
 
 
 class BindForwarder(BaseModel):
@@ -34,6 +37,10 @@ class BindZoneConfig(BaseModel):
     dnssec_policy: str | None = None
     key_directory: str | None = None
     inline_signing: bool | None = None
+    checkds: CheckDs | None = None
+    statements: list[str] = Field(
+        default_factory=list, description="Every statement of the block, in order, as written."
+    )
     source_file: str | None = None
     view: str | None = None
 
@@ -63,6 +70,12 @@ class NamedConfig(BaseModel):
     allow_transfer: list[str] = Field(default_factory=list)
     also_notify: list[str] = Field(default_factory=list)
     dnssec_validation: str | None = None
+    option_statements: list[str] = Field(
+        default_factory=list, description="Every statement of `options`, in order, as written."
+    )
+    main_includes: list[str] = Field(
+        default_factory=list, description="Files that named.conf itself includes, in order."
+    )
     dnssec_policies: dict[str, BindDnssecPolicy] = Field(default_factory=dict)
     acls: dict[str, BindNamedBlock] = Field(default_factory=dict)
     logging: BindNamedBlock | None = None
@@ -323,7 +336,12 @@ def _parse_zone_block(
     zone_name: str, inner: list[_Token], source_file: str, *, view: str | None = None
 ) -> BindZoneConfig:
     clean_name = zone_name.strip().lower().rstrip(".") or "."
-    zone = BindZoneConfig(name=clean_name, source_file=source_file, view=view)
+    zone = BindZoneConfig(
+        name=clean_name,
+        source_file=source_file,
+        view=view,
+        statements=_format_block_statements(inner),
+    )
     i = 0
     n = len(inner)
     while i < n:
@@ -355,6 +373,8 @@ def _parse_zone_block(
             zone.key_directory = stmt[0].value
         elif key == "inline-signing" and stmt:
             zone.inline_signing = stmt[0].value.lower() == "yes"
+        elif key == "checkds" and stmt:
+            zone.checkds = _CHECKDS.get(stmt[0].value.lower())
     return zone
 
 
@@ -409,6 +429,13 @@ def resolve_bind_zone_path(remote_file: str, directory: str = "/var/lib/named") 
     return posixpath.normpath(posixpath.join(directory, remote_file))
 
 
+def named_zone_is_dynamic(decl: BindZoneConfig) -> bool:
+    """True when named accepts dynamic updates for the zone (and so keeps a journal)."""
+    if decl.update_policy:
+        return True
+    return any(item.lower() not in ("none", "!any") for item in decl.allow_update)
+
+
 def parse_named_conf(
     content: str,
     *,
@@ -442,6 +469,8 @@ def parse_named_conf(
                             posixpath.join(posixpath.dirname(current_path), inc_raw)
                         )
                     )
+                    if current_path == source_path and inc_path not in config.main_includes:
+                        config.main_includes.append(inc_path)
                     if inc_path not in visited:
                         visited.add(inc_path)
                         inc_name = posixpath.basename(inc_path).lower()
@@ -465,6 +494,7 @@ def parse_named_conf(
                     j += 1
                 inner, i = _read_block(tokens, j)
                 _parse_options_block(inner, config)
+                config.option_statements.extend(_format_block_statements(inner))
                 continue
 
             if kw == "zone":

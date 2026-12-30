@@ -456,6 +456,8 @@ def test_backup_dnssec_keys_off_git_and_workspace_warning(tmp_path: Path) -> Non
     )
     assert saved_priv.read_bytes() == b"PRIVATE-KEY"
     assert (saved_priv.stat().st_mode & 0o777) == 0o600
+    dirs = [d for d in res.backup_dir.rglob("*") if d.is_dir()]
+    assert dirs and all((d.stat().st_mode & 0o777) == 0o700 for d in dirs)
     assert not (res.backup_dir / "primary" / "var" / "lib" / "named" / "home.arpa.zone").exists()
 
     inside_res = backup_dnssec_keys(
@@ -775,3 +777,76 @@ def test_pull_follows_nested_zone_file_includes(tmp_path: Path) -> None:
     assert records_inc.is_file()
     assert 'note IN TXT "secret foo;"' in records_inc.read_text(encoding="utf-8")
     assert (snap_dir / "etc" / "bind" / "nested.inc").is_file()
+
+
+def test_pull_freezes_every_zone_the_live_named_conf_makes_dynamic(tmp_path: Path) -> None:
+    """box's layout: zones keep their live file names and every zone accepts updates."""
+    named = b"""options { directory "/var/lib/named"; };
+include "/etc/rndc.key";
+include "/etc/named.d/zones.conf";
+zone "home.arpa" in { type master; file "master/home.arpa";
+    allow-update { key rndc-key; }; inline-signing yes; };
+zone "lab.home.arpa" in { type master; file "master/lab.home.arpa";
+    allow-update { key rndc-key; }; };
+zone "labone.lab.home.arpa" in { type master; file "master/labone.lab.home.arpa";
+    allow-update { key rndc-key; }; dnssec-policy "p"; inline-signing yes; };
+zone "signed.home.arpa" in { type master; file "master/signed.home.arpa";
+    dnssec-policy "p"; inline-signing yes; };
+zone "static.home.arpa" in { type master; file "master/static.home.arpa";
+    allow-update { none; }; };
+"""
+    zones_inc = b"""zone "0.168.192.in-addr.arpa" in { type master; file "master/db.192.168.0";
+    update-policy { grant rndc-key zonesub ANY; }; };
+"""
+    zone_paths = [
+        "/var/lib/named/master/home.arpa",
+        "/var/lib/named/master/lab.home.arpa",
+        "/var/lib/named/master/labone.lab.home.arpa",
+        "/var/lib/named/master/signed.home.arpa",
+        "/var/lib/named/master/static.home.arpa",
+        "/var/lib/named/master/db.192.168.0",
+    ]
+    transports: dict[str, FakeTransport] = {}
+
+    def factory(server: ServerConfig) -> RemoteTransport:
+        files = {
+            "/etc/named.conf": b'options { directory "/var/lib/named"; };\n',
+            "/etc/dhcpd.conf": b"\n",
+        }
+        if server.role == "primary":
+            files["/etc/named.conf"] = named
+            files["/etc/named.d/zones.conf"] = zones_inc
+            files["/etc/rndc.key"] = b'key "rndc-key" { secret "SECRET"; };\n'
+            for path in zone_paths:
+                files[path] = b"$TTL 1D\n"
+        tr = FakeTransport(
+            files=files,
+            dirs={"/etc/named.d": ["/etc/named.d/zones.conf"], "/var/lib/named": []},
+        )
+        tr.fail_read_paths = {"/etc/rndc.key"}  # never read key material to find zones
+        transports[server.role] = tr
+        return tr
+
+    manifest = pull_snapshots(
+        _sample_config(),
+        base_dir=tmp_path,
+        transport_factory=factory,
+        now=datetime(2026, 12, 11, 7, 0, 0, tzinfo=UTC),
+    )
+
+    pri = transports["primary"].commands
+    freezes = [c.removeprefix("sudo -n rndc freeze ") for c in pri if "rndc freeze" in c]
+    thaws = [c.removeprefix("sudo -n rndc thaw ") for c in pri if "rndc thaw" in c]
+    assert freezes == [
+        "home.arpa",
+        "lab.home.arpa",
+        "0.168.192.in-addr.arpa",  # from the include, which comes first in named.conf
+        "labone.lab.home.arpa",
+    ]
+    assert pri[: len(freezes)] == [f"sudo -n rndc freeze {z}" for z in freezes]
+    assert thaws == list(reversed(freezes))
+    assert manifest.servers["primary"].frozen_zones == freezes
+    assert not any("rndc" in c for c in transports["secondary"].commands)
+    pulled = {f.remote_path for f in manifest.servers["primary"].files}
+    assert set(zone_paths) <= pulled
+    assert "/etc/rndc.key" not in pulled

@@ -337,6 +337,11 @@ def retire_host(
 ) -> HostEntry:
     """Mark a host `retired` (never deleting the record) and optionally release its IP."""
     host = find_host(inventory, hostname, zone=zone)
+    if host.dhcp_disabled is not None:
+        raise HostOperationError(
+            f"Host '{host.hostname}' is a switched-off DHCP reservation (dhcp_disabled): "
+            "already retired; its address stays on the commented line."
+        )
     host.status = "retired"
     if release_ip:
         host.ip = None

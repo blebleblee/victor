@@ -583,6 +583,8 @@ def import_cmd(
     table.add_column("Count", justify="right")
     table.add_row("DHCP reserved hosts added", str(res.reserved_hosts))
     table.add_row("DNS static hosts added", str(res.static_hosts))
+    if res.disabled_hosts:
+        table.add_row("Switched-off DHCP reservations kept", str(res.disabled_hosts))
     if res.merged_existing_hosts:
         table.add_row("Preserved existing hosts", str(res.merged_existing_hosts))
     table.add_row("DDNS dynamic records skipped", str(res.skipped_ddns_records))

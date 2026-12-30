@@ -32,12 +32,16 @@ from victor.config import (
 from victor.config import (
     reverse_subnets_for_cidr as reverse_subnets_for_cidr,
 )
+from victor.design import lab_subnet_range, lab_subnet_statements
 from victor.inventory import (
     HostEntry,
     Inventory,
+    RoomDef,
+    ServerDesign,
     ZoneExtraRecord,
     ZoneSettings,
     inventory_dir_path,
+    load_carried_files,
     load_inventory,
     validate_inventory_policies,
 )
@@ -45,6 +49,7 @@ from victor.parsers.bind import (
     BindZoneRecord,
     FileLoader,
     make_snapshot_file_loader,
+    named_zone_is_dynamic,
     parse_named_conf,
     parse_zone_file,
     resolve_bind_zone_path,
@@ -53,14 +58,12 @@ from victor.parsers.dhcpd import parse_dhcpd_conf
 
 _ARM64 = platform.machine().lower() in {"arm64", "aarch64"}
 
+# BIND 9.20 (the servers' release), one multi-arch index (amd64, arm64): ubuntu/bind9:9.20-25.04.
+# ISC's own 9.20 image is amd64-only and the 26.04 build has no shell, which the stdin-tar
+# staging below needs.
 DEFAULT_BIND9_IMAGE = os.environ.get(
     "VICTOR_BIND9_IMAGE",
-    "docker.io/ubuntu/bind9@sha256:235359759caf79a19890352961db1798dc81c46da2f528ec801c6a92fc09d1a4"
-    if _ARM64
-    else (
-        "docker.io/internetsystemsconsortium/bind9@"
-        "sha256:1ffb29c718ee2540c5643c1e8166629a07bbd505f99107baae535e9f86eb7eef"
-    ),
+    "docker.io/ubuntu/bind9@sha256:45d541e9688f2c9010d22a78200117b66ed2df31b78f3464876f7e6e15cfaf77",
 )
 DEFAULT_DHCPD_IMAGE = os.environ.get(
     "VICTOR_DHCPD_IMAGE",
@@ -115,20 +118,24 @@ class BuildManifest(BaseModel):
     snapshot_used: str | None = None
     ddns_zones: list[str] = Field(default_factory=list)
     serials: dict[str, int] = Field(default_factory=dict)
+    zone_files: dict[str, str] = Field(default_factory=dict)
     preserved_ddns_counts: dict[str, int] = Field(default_factory=dict)
     files: list[GeneratedFileInfo] = Field(default_factory=list)
     validations: list[ValidationCheckResult] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
+    def zone_origin_for(self, remote_path: str) -> str | None:
+        """Zone origin of a generated zone file, or None when the file is not a zone."""
+        return zone_origin_for_path(remote_path, self.zone_files)
+
     def missing_native_checks(self) -> list[tuple[str, str]]:
         required = {
             (file.server, check) for file in self.files for check in ("named-checkconf", "dhcpd -t")
         }
-        required.update(
-            (file.server, f"named-checkzone.{posixpath.basename(file.remote_path)[:-5]}")
-            for file in self.files
-            if file.remote_path.endswith(".zone")
-        )
+        for file in self.files:
+            origin = self.zone_origin_for(file.remote_path)
+            if origin is not None:
+                required.add((file.server, f"named-checkzone.{origin}"))
         passed = {
             (check.server, check.name)
             for check in self.validations
@@ -153,9 +160,11 @@ def compute_build_input_hashes(config: VictorConfig, inventory: Inventory) -> tu
                     h.mode,
                     h.status == "retired",
                     list(h.aliases),
+                    # Only for switched-off reservations, so other hashes stay as they were.
+                    *([h.dhcp_disabled] if h.dhcp_disabled is not None else []),
                 ]
                 for h in inventory.hosts
-                if h.mode in ("static", "reserved")
+                if h.mode in ("static", "reserved") or h.dhcp_disabled is not None
             ],
             key=lambda item: (str(item[0]), str(item[1]), str(item[2])),
         ),
@@ -168,13 +177,32 @@ def compute_build_input_hashes(config: VictorConfig, inventory: Inventory) -> tu
 
 
 @dataclass(frozen=True)
+class _LabSubnetView:
+    network: str
+    netmask: str
+    statements: list[str]
+    pool_range: str
+
+
+@dataclass(frozen=True)
 class _ZoneDecl:
     name: str
     filename: str
+    path: str
     ddns_enabled: bool
     dnssec_policy: str | None = None
     key_directory: str | None = None
     inline_signing: bool = False
+    checkds: str | None = None
+
+
+def zone_origin_for_path(remote_path: str, zone_files: dict[str, str] | None) -> str | None:
+    """Zone origin of a zone file path: from the build manifest map, else `<origin>.zone`."""
+    if zone_files and remote_path in zone_files:
+        return zone_files[remote_path]
+    if not zone_files and remote_path.endswith(".zone"):
+        return posixpath.basename(remote_path)[: -len(".zone")]
+    return None
 
 
 @dataclass(frozen=True)
@@ -182,9 +210,107 @@ class _DhcpHostView:
     dhcp_name: str
     hostname: str
     mac: str
-    ip: str
+    ip: str | None
     zone: str
     zone_domain: str
+    statements: list[str] | None = None
+    room: str | None = None
+    description: str = ""
+    disabled_tag: str | None = None
+
+
+# Column the `{` of a one-line host reservation is tab-aligned to (8-column tabs), as in
+# hand-kept dhcpd.static files.
+_DHCP_HOST_BRACE_COLUMN = 24
+
+
+def _dhcp_host_statements(host: _DhcpHostView) -> list[str]:
+    """Statements of one reservation in the order a hand-kept dhcpd.static writes them.
+
+    `ddns-updates ...` comes first, then `hardware ethernet`, the host's other statements,
+    and `fixed-address` last.
+    """
+    if host.statements is not None:
+        extra = [st.strip().rstrip(";").strip() for st in host.statements]
+    else:
+        extra = [f'option host-name "{host.hostname}"', f'ddns-hostname "{host.hostname}"']
+        if host.zone != "main":
+            extra.append(f'option domain-name "{host.zone_domain}"')
+    extra = [st for st in extra if st]
+    leading = [st for st in extra if st.split(None, 1)[0].lower() == "ddns-updates"]
+    trailing = [st for st in extra if st not in leading]
+    statements = [*leading, f"hardware ethernet {host.mac}", *trailing]
+    if host.ip:
+        statements.append(f"fixed-address {host.ip}")
+    return statements
+
+
+def _dhcp_host_line(host: _DhcpHostView) -> str:
+    """`host NAME<tabs>{ stmt; ...; }`, with the host description as a trailing comment.
+
+    A switched-off reservation gets the same line behind `#<tag> `, so dhcpd ignores it.
+    """
+    head = f"host {host.dhcp_name} "
+    column = len(head)
+    while column < _DHCP_HOST_BRACE_COLUMN:
+        head += "\t"
+        column = (column // 8 + 1) * 8
+    line = head + "{ " + " ".join(f"{st};" for st in _dhcp_host_statements(host)) + " }"
+    comment = " ".join(host.description.split())
+    if comment:
+        line += f"   # {comment}"
+    if host.disabled_tag is not None:
+        line = f"#{host.disabled_tag} {line}"
+    return line
+
+
+def _room_range_label(room: RoomDef) -> str:
+    """`192.168.240.30-39` for a range inside one /24, else `start-end` in full."""
+    start, end = str(room.start_ip), str(room.end_ip)
+    start_net, end_net = start.rsplit(".", 1)[0], end.rsplit(".", 1)[0]
+    if start_net == end_net:
+        return f"{start}-{end.rsplit('.', 1)[1]}"
+    return f"{start}-{end}"
+
+
+def render_dhcpd_hosts(hosts: list[_DhcpHostView], rooms: dict[str, RoomDef]) -> str:
+    """Render host reservations one line per host, grouped by room.
+
+    Rooms come in start-IP order (as `rooms.yaml` stores them), each under a
+    `### <description or id> <range>` banner, with their hosts in IP order. Hosts without a
+    room (or with an unknown one) follow at the end, without a banner; hosts without an
+    address sort last. Switched-off reservations sort among them by address too (after an active
+    host on the same address).
+    """
+
+    def host_key(item: _DhcpHostView) -> tuple[int, int, int, str]:
+        disabled = 0 if item.disabled_tag is None else 1
+        if item.ip is None:
+            return (1, 0, disabled, item.dhcp_name)
+        return (0, int(ipaddress.IPv4Address(item.ip)), disabled, item.dhcp_name)
+
+    ordered_rooms = sorted(rooms.items(), key=lambda kv: (int(kv[1].start_ip), kv[0]))
+    by_room: dict[str | None, list[_DhcpHostView]] = {}
+    for host in hosts:
+        key = host.room if host.room in rooms else None
+        by_room.setdefault(key, []).append(host)
+
+    blocks: list[list[str]] = []
+    for room_id, room in ordered_rooms:
+        members = by_room.get(room_id)
+        if not members:
+            continue
+        title = f"### {room.description.strip() or room_id} {_room_range_label(room)}"
+        rule = "#" * len(title)
+        blocks.append(
+            [rule, title, rule, *(_dhcp_host_line(h) for h in sorted(members, key=host_key))]
+        )
+    unassigned = by_room.get(None)
+    if unassigned:
+        blocks.append([_dhcp_host_line(h) for h in sorted(unassigned, key=host_key)])
+    if not blocks:
+        return ""
+    return "\n\n".join("\n".join(block) for block in blocks) + "\n"
 
 
 def _jinja_env() -> Environment:
@@ -335,6 +461,70 @@ def _load_snapshot_zone_texts(
     """Load primary zone texts from an explicit or LATEST snapshot if available."""
     bundle = _load_snapshot_zone_bundle(config, base_dir=base_dir, snapshot_id=snapshot_id)
     return bundle.snapshot_id, bundle.texts
+
+
+def _check_carried_named_conf(
+    server_name: str,
+    role: str,
+    named_path: str,
+    carried: dict[str, bytes],
+    zones: list[_ZoneDecl],
+) -> list[str]:
+    """A carried named.conf must declare every managed zone, on the primary with victor's file.
+
+    Returns the managed zones the primary's carried named.conf makes dynamic (`allow-update`
+    or `update-policy`): deploy must freeze those like DDNS zones (ADR 0002).
+    """
+
+    def _load(remote: str) -> str | None:
+        data = carried.get(remote)
+        return data.decode("utf-8", errors="replace") if data is not None else None
+
+    parsed = parse_named_conf(
+        carried[named_path].decode("utf-8", errors="replace"),
+        source_path=named_path,
+        file_loader=_load,
+    )
+    problems: list[str] = []
+    dynamic: list[str] = []
+    for z in zones:
+        decl = parsed.zones.get(z.name.lower().rstrip("."))
+        if decl is None:
+            problems.append(f"zone '{z.name}' is not declared")
+            continue
+        if role == "primary":
+            if named_zone_is_dynamic(decl):
+                dynamic.append(z.name)
+            if decl.zone_type not in ("master", "primary"):
+                problems.append(f"zone '{z.name}' is type {decl.zone_type}, not master")
+            elif resolve_bind_zone_path(
+                decl.file or "", parsed.directory
+            ) != resolve_bind_zone_path(z.path, parsed.directory):
+                problems.append(
+                    f"zone '{z.name}' names file {decl.file!r}, victor writes {z.path!r}"
+                )
+        elif decl.zone_type not in ("slave", "secondary"):
+            problems.append(f"zone '{z.name}' is type {decl.zone_type}, not slave")
+    if problems:
+        raise BuildError(
+            f"Carried {named_path} of '{server_name}' does not fit the inventory: "
+            + "; ".join(problems)
+            + ". Edit inventory/carried or re-import."
+        )
+    return dynamic
+
+
+def _soa_timers(settings: ZoneSettings | None) -> tuple[str, str, str, str]:
+    """SOA refresh, retry, expire, minimum: the zone's own or victor's defaults."""
+    s = settings or ZoneSettings(name="defaults.invalid")
+    return (s.refresh, s.retry, s.expire, s.minimum)
+
+
+def _zone_rel_path(zone_name: str, settings: ZoneSettings | None) -> str:
+    """Zone data file relative to the named data directory (or absolute, as named.conf names it)."""
+    if settings is not None and settings.file:
+        return settings.file
+    return f"master/{zone_name}.zone"
 
 
 def _qualify_dns_target(name: str, origin: str) -> str:
@@ -651,15 +841,45 @@ def _stage_with_dummy_ddns_key(
         )
 
 
+def _staged_zone_files(
+    srv_stage: Path, named_data_dir: str, zone_files: dict[str, str] | None
+) -> list[tuple[Path, str]]:
+    """Staged primary zone files and their origins (manifest map, else `master/*.zone`)."""
+    if zone_files:
+        found = [
+            (srv_stage / remote.lstrip("/"), origin)
+            for remote, origin in sorted(zone_files.items())
+        ]
+        return [(path, origin) for path, origin in found if path.is_file()]
+    master_dir = srv_stage / named_data_dir.lstrip("/") / "master"
+    if not master_dir.is_dir():
+        return []
+    return [(z, z.name[: -len(".zone")]) for z in sorted(master_dir.glob("*.zone"))]
+
+
+_DHCPD_INCLUDE_RE = re.compile(r'^\s*include\s+"([^"]+)"\s*;', re.MULTILINE)
+
+
+def _staged_dhcpd_includes(srv_stage: Path, dhcpd_text: str) -> list[str]:
+    """Absolute include paths named by a staged dhcpd.conf that the build staged too."""
+    paths: list[str] = []
+    for inc in _DHCPD_INCLUDE_RE.findall(dhcpd_text):
+        if posixpath.isabs(inc) and inc not in paths and (srv_stage / inc.lstrip("/")).is_file():
+            paths.append(inc)
+    return paths
+
+
 def _rewrite_paths_for_local_check(
     *,
     srv_stage: Path,
     server_cfg: ServerConfig,
     inventory: Inventory,
+    rewrite_named: bool = True,
+    rewrite_dhcpd: bool = True,
 ) -> tuple[Path, Path]:
     """Rewrite absolute paths inside staged configs so local validators run without chroot."""
     named_path = srv_stage / server_cfg.paths.named_conf.lstrip("/")
-    if named_path.is_file():
+    if rewrite_named and named_path.is_file():
         text = named_path.read_text(encoding="utf-8")
         data_dir = server_cfg.paths.named_data_dir
         zones_inc = posixpath.join(server_cfg.paths.named_include_dir, "victor-zones.conf")
@@ -673,11 +893,14 @@ def _rewrite_paths_for_local_check(
         named_path.write_text(text, encoding="utf-8")
 
     dhcpd_path = srv_stage / server_cfg.paths.dhcpd_conf.lstrip("/")
-    if dhcpd_path.is_file():
+    if rewrite_dhcpd and dhcpd_path.is_file():
         d_text = dhcpd_path.read_text(encoding="utf-8")
+        includes = _staged_dhcpd_includes(srv_stage, d_text)
         key_inc = inventory.network.dhcp.ddns_key_include
-        if key_inc:
-            d_text = d_text.replace(f'"{key_inc}"', f'"{srv_stage / key_inc.lstrip("/")}"')
+        if key_inc and key_inc not in includes:
+            includes.append(key_inc)
+        for inc in includes:
+            d_text = d_text.replace(f'"{inc}"', f'"{srv_stage / inc.lstrip("/")}"')
         dhcpd_path.write_text(d_text, encoding="utf-8")
 
     return named_path, dhcpd_path
@@ -701,6 +924,7 @@ def _run_native_or_docker_validators(
     runner: LocalCommandRunner,
     bind9_image: str,
     dhcpd_image: str,
+    zone_files: dict[str, str] | None = None,
 ) -> list[ValidationCheckResult]:
     """Validate generated files with local named-checkconf/dhcpd or Podman/Docker containers."""
     results: list[ValidationCheckResult] = []
@@ -731,12 +955,21 @@ def _run_native_or_docker_validators(
             local_named_conf: Path | None = None
             local_dhcpd_conf: Path | None = None
             is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-            if (local_named or local_dhcpd) and not is_root:
-                local_named_conf, local_dhcpd_conf = _rewrite_paths_for_local_check(
+            # As root, named-checkconf runs chrooted (`-t`) into the stage, so named.conf keeps
+            # its live paths. dhcpd has no chroot option: its includes must always point into
+            # the stage, or `dhcpd -t` reads (or misses) the host's own files.
+            rewrite_named = bool(local_named) and not is_root
+            rewrite_dhcpd = bool(local_dhcpd)
+            if rewrite_named or rewrite_dhcpd:
+                named_conf_path, dhcpd_conf_path = _rewrite_paths_for_local_check(
                     srv_stage=srv_stage,
                     server_cfg=server_cfg,
                     inventory=inventory,
+                    rewrite_named=rewrite_named,
+                    rewrite_dhcpd=rewrite_dhcpd,
                 )
+                local_named_conf = named_conf_path if rewrite_named else None
+                local_dhcpd_conf = dhcpd_conf_path if rewrite_dhcpd else None
 
             # 1. named-checkconf & named-checkzone
             stage_tar: bytes | None = None
@@ -790,51 +1023,50 @@ def _run_native_or_docker_validators(
                 )
 
             if server_cfg.role == "primary":
-                master_dir = srv_stage / server_cfg.paths.named_data_dir.lstrip("/") / "master"
-                if master_dir.is_dir():
-                    for z_file in sorted(master_dir.glob("*.zone")):
-                        zone_origin = z_file.name[: -len(".zone")]
-                        if local_checkzone:
-                            proc = runner([local_checkzone, zone_origin, str(z_file)])
-                            results.append(
-                                ValidationCheckResult(
-                                    name=f"named-checkzone.{zone_origin}",
-                                    server=server_name,
-                                    backend="local",
-                                    status="pass" if proc.returncode == 0 else "fail",
-                                    detail=(proc.stdout or proc.stderr).strip() or "OK",
-                                )
+                for z_file, zone_origin in _staged_zone_files(
+                    srv_stage, server_cfg.paths.named_data_dir, zone_files
+                ):
+                    if local_checkzone:
+                        proc = runner([local_checkzone, zone_origin, str(z_file)])
+                        results.append(
+                            ValidationCheckResult(
+                                name=f"named-checkzone.{zone_origin}",
+                                server=server_name,
+                                backend="local",
+                                status="pass" if proc.returncode == 0 else "fail",
+                                detail=(proc.stdout or proc.stderr).strip() or "OK",
                             )
-                        elif container_bin is not None:
-                            rel_zone = z_file.relative_to(srv_stage).as_posix()
-                            proc = runner(
-                                [
-                                    container_bin,
-                                    "run",
-                                    "--rm",
-                                    "-i",
-                                    "--entrypoint",
-                                    "sh",
-                                    bind9_image,
-                                    "-c",
-                                    (
-                                        "mkdir -p /tmp/victor-stage && "
-                                        "tar -xf - -C /tmp/victor-stage && "
-                                        f"exec named-checkzone {shlex.quote(zone_origin)} "
-                                        f"{shlex.quote('/tmp/victor-stage/' + rel_zone)}"
-                                    ),
-                                ],
-                                stdin_bytes=stage_tar,
+                        )
+                    elif container_bin is not None:
+                        rel_zone = z_file.relative_to(srv_stage).as_posix()
+                        proc = runner(
+                            [
+                                container_bin,
+                                "run",
+                                "--rm",
+                                "-i",
+                                "--entrypoint",
+                                "sh",
+                                bind9_image,
+                                "-c",
+                                (
+                                    "mkdir -p /tmp/victor-stage && "
+                                    "tar -xf - -C /tmp/victor-stage && "
+                                    f"exec named-checkzone {shlex.quote(zone_origin)} "
+                                    f"{shlex.quote('/tmp/victor-stage/' + rel_zone)}"
+                                ),
+                            ],
+                            stdin_bytes=stage_tar,
+                        )
+                        results.append(
+                            ValidationCheckResult(
+                                name=f"named-checkzone.{zone_origin}",
+                                server=server_name,
+                                backend=container_backend,
+                                status="pass" if proc.returncode == 0 else "fail",
+                                detail=(proc.stdout or proc.stderr).strip() or "OK",
                             )
-                            results.append(
-                                ValidationCheckResult(
-                                    name=f"named-checkzone.{zone_origin}",
-                                    server=server_name,
-                                    backend=container_backend,
-                                    status="pass" if proc.returncode == 0 else "fail",
-                                    detail=(proc.stdout or proc.stderr).strip() or "OK",
-                                )
-                            )
+                        )
 
             # 2. dhcpd -t
             dhcpd_stage_path = srv_stage / server_cfg.paths.dhcpd_conf.lstrip("/")
@@ -854,15 +1086,20 @@ def _run_native_or_docker_validators(
                 )
             elif container_bin is not None:
                 dhcp_entries: list[tuple[str, bytes]] = []
+                dhcp_includes: list[str] = []
                 if dhcpd_stage_path.is_file():
-                    dhcp_entries.append(
-                        (server_cfg.paths.dhcpd_conf.lstrip("/"), dhcpd_stage_path.read_bytes())
+                    dhcpd_bytes = dhcpd_stage_path.read_bytes()
+                    dhcp_entries.append((server_cfg.paths.dhcpd_conf.lstrip("/"), dhcpd_bytes))
+                    dhcp_includes = _staged_dhcpd_includes(
+                        srv_stage, dhcpd_bytes.decode("utf-8", errors="replace")
                     )
                 key_inc = inventory.network.dhcp.ddns_key_include
-                if key_inc:
-                    staged_key = srv_stage / key_inc.lstrip("/")
-                    if staged_key.is_file():
-                        dhcp_entries.append((key_inc.lstrip("/"), staged_key.read_bytes()))
+                if key_inc and key_inc not in dhcp_includes:
+                    dhcp_includes.append(key_inc)
+                for inc in dhcp_includes:
+                    staged_inc = srv_stage / inc.lstrip("/")
+                    if staged_inc.is_file():
+                        dhcp_entries.append((inc.lstrip("/"), staged_inc.read_bytes()))
                 dhcp_tar = _build_files_tar(dhcp_entries)
                 docker_cmd = [
                     container_bin,
@@ -1051,19 +1288,23 @@ def build_configs(
     all_zones: list[_ZoneDecl] = [
         _ZoneDecl(
             name=main_domain,
-            filename=f"{main_domain}.zone",
+            filename=posixpath.basename(_zone_rel_path(main_domain, main_zone_settings)),
+            path=_zone_rel_path(main_domain, main_zone_settings),
             ddns_enabled=main_ddns,
             dnssec_policy=main_zone_settings.dnssec_policy if main_zone_settings else None,
             key_directory=main_zone_settings.key_directory if main_zone_settings else None,
             inline_signing=main_zone_settings.inline_signing if main_zone_settings else False,
+            checkds=main_zone_settings.checkds if main_zone_settings else None,
         ),
         _ZoneDecl(
             name=lab_domain,
-            filename=f"{lab_domain}.zone",
+            filename=posixpath.basename(_zone_rel_path(lab_domain, lab_zone_settings)),
+            path=_zone_rel_path(lab_domain, lab_zone_settings),
             ddns_enabled=lab_ddns,
             dnssec_policy=lab_zone_settings.dnssec_policy if lab_zone_settings else None,
             key_directory=lab_zone_settings.key_directory if lab_zone_settings else None,
             inline_signing=lab_zone_settings.inline_signing if lab_zone_settings else False,
+            checkds=lab_zone_settings.checkds if lab_zone_settings else None,
         ),
     ]
     for ez in extra_zones:
@@ -1073,11 +1314,13 @@ def build_configs(
         all_zones.append(
             _ZoneDecl(
                 name=ez.domain,
-                filename=f"{ez.domain}.zone",
+                filename=posixpath.basename(_zone_rel_path(ez.domain, ez_settings)),
+                path=_zone_rel_path(ez.domain, ez_settings),
                 ddns_enabled=ez.ddns_enabled or (ez.domain in ddns_set),
                 dnssec_policy=ez_settings.dnssec_policy if ez_settings else None,
                 key_directory=ez_settings.key_directory if ez_settings else None,
                 inline_signing=ez_settings.inline_signing if ez_settings else False,
+                checkds=ez_settings.checkds if ez_settings else None,
             )
         )
     for rev_origin, _ in rev_specs:
@@ -1085,11 +1328,13 @@ def build_configs(
         all_zones.append(
             _ZoneDecl(
                 name=rev_origin,
-                filename=f"{rev_origin}.zone",
+                filename=posixpath.basename(_zone_rel_path(rev_origin, rev_s)),
+                path=_zone_rel_path(rev_origin, rev_s),
                 ddns_enabled=rev_ddns_by_origin.get(rev_origin, False),
                 dnssec_policy=rev_s.dnssec_policy if rev_s else None,
                 key_directory=rev_s.key_directory if rev_s else None,
                 inline_signing=rev_s.inline_signing if rev_s else False,
+                checkds=rev_s.checkds if rev_s else None,
             )
         )
 
@@ -1151,7 +1396,10 @@ def build_configs(
         active_dns_hosts = [
             h
             for h in inventory.hosts
-            if h.status != "retired" and h.mode in ("static", "reserved") and h.ip is not None
+            if h.status != "retired"
+            and h.mode in ("static", "reserved")
+            and h.ip is not None
+            and h.dns == "static"
         ]
         active_dns_hosts.sort(key=lambda h: (int(h.ip) if h.ip else 0, h.hostname))
 
@@ -1200,7 +1448,7 @@ def build_configs(
         delegations_by_parent: dict[str, list[ZoneExtraRecord]] = {}
         forward_domain_set = {domain for _, domain, _, _ in forward_specs}
         for _, child_domain, _, child_ns in forward_specs:
-            if child_domain == main_domain:
+            if child_domain == main_domain or not inventory.network.auto_delegations:
                 continue
             parent_domain: str | None = None
             parts = child_domain.split(".")
@@ -1263,6 +1511,7 @@ def build_configs(
                     else admin_email
                 ),
                 serial=serial,
+                soa_timers=_soa_timers(z_settings),
                 nameservers=z_ns,
                 ns_a_records=ns_glue,
                 hosts=z_hosts,
@@ -1270,7 +1519,7 @@ def build_configs(
                 preserved_ddns=preserved,
             )
             remote_zone_path = posixpath.join(
-                pri_cfg.paths.named_data_dir, "master", f"{domain}.zone"
+                pri_cfg.paths.named_data_dir, _zone_rel_path(domain, z_settings)
             )
             manifest.files.append(
                 _write_generated_file(
@@ -1280,18 +1529,19 @@ def build_configs(
                     content=zone_body,
                 )
             )
+            manifest.zone_files[remote_zone_path] = domain
             manifest.serials[domain] = serial
             manifest.preserved_ddns_counts[domain] = len(preserved)
 
         # Render reverse /24 PTR zone files on primary.
         for rev_origin, rev_net in rev_specs:
-            ptr_records: list[tuple[str, str]] = []
+            ptr_records: list[tuple[str, str, str | None]] = []
             managed_octets: set[str] = set()
             for h in active_dns_hosts:
-                if h.ip is not None and h.ip in rev_net:
+                if h.ip is not None and h.ip in rev_net and h.ptr:
                     octet = str(int(h.ip.packed[3]))
                     domain = inventory.network.domain_for_zone(h.zone)
-                    ptr_records.append((octet, f"{h.hostname}.{domain}"))
+                    ptr_records.append((octet, f"{h.hostname}.{domain}", h.ttl))
                     managed_octets.add(octet)
 
             preserved_rev: list[BindZoneRecord] = []
@@ -1309,16 +1559,25 @@ def build_configs(
             rev_body = rev_zone_tpl.render(
                 origin=rev_origin,
                 ttl=rev_settings.ttl if rev_settings else "1D",
-                primary_ns=primary_ns,
-                admin_email=admin_email,
+                primary_ns=(
+                    _qualify_dns_target(rev_settings.primary_ns, rev_origin)
+                    if rev_settings and rev_settings.primary_ns
+                    else primary_ns
+                ),
+                admin_email=(
+                    _qualify_dns_target(rev_settings.admin_email, rev_origin)
+                    if rev_settings and rev_settings.admin_email
+                    else admin_email
+                ),
                 serial=serial,
+                soa_timers=_soa_timers(rev_settings),
                 nameservers=main_nameservers,
                 ptr_records=ptr_records,
                 extra_records=rev_settings.extra_records if rev_settings else [],
                 preserved_ddns=preserved_rev,
             )
             remote_rev_path = posixpath.join(
-                pri_cfg.paths.named_data_dir, "master", f"{rev_origin}.zone"
+                pri_cfg.paths.named_data_dir, _zone_rel_path(rev_origin, rev_settings)
             )
             manifest.files.append(
                 _write_generated_file(
@@ -1328,6 +1587,7 @@ def build_configs(
                     content=rev_body,
                 )
             )
+            manifest.zone_files[remote_rev_path] = rev_origin
             manifest.serials[rev_origin] = serial
             manifest.preserved_ddns_counts[rev_origin] = len(preserved_rev)
 
@@ -1339,20 +1599,48 @@ def build_configs(
 
         reserved_hosts = [
             _DhcpHostView(
-                dhcp_name=f"{h.hostname}-{h.zone}" if h.zone != "main" else h.hostname,
+                dhcp_name=h.dhcp_name
+                or (f"{h.hostname}-{h.zone}" if h.zone != "main" else h.hostname),
                 hostname=h.hostname,
                 mac=h.mac,
-                ip=str(h.ip),
+                ip=str(h.ip) if h.ip is not None else None,
                 zone=h.zone,
                 zone_domain=inventory.network.domain_for_zone(h.zone),
+                statements=h.dhcp_statements,
+                room=h.room,
+                description=h.description,
+                disabled_tag=h.dhcp_disabled,
             )
             for h in inventory.hosts
-            if h.status != "retired"
-            and h.mode == "reserved"
-            and h.ip is not None
-            and h.mac is not None
+            if h.mac is not None
+            and (
+                h.dhcp_disabled is not None
+                or (
+                    h.status != "retired"
+                    and (
+                        (h.mode == "reserved" and h.ip is not None)
+                        or (h.mode == "dynamic" and h.dhcp_statements is not None)
+                    )
+                )
+            )
         ]
-        reserved_hosts.sort(key=lambda item: (ipaddress.IPv4Address(item.ip), item.dhcp_name))
+        dhcpd_hosts_text = render_dhcpd_hosts(reserved_hosts, inventory.rooms)
+
+        lab = inventory.network.dhcp.lab_subnets
+        lab_subnets = (
+            [
+                _LabSubnetView(
+                    network=str(net.network_address),
+                    netmask=str(net.netmask),
+                    statements=lab_subnet_statements(net, ez.domain, dns_servers, lab),
+                    pool_range=" ".join(lab_subnet_range(net, lab)),
+                )
+                for ez in extra_zones
+                for net in (ipaddress.IPv4Network(c, strict=False) for c in ez.subnets)
+            ]
+            if lab is not None
+            else []
+        )
 
         ddns_zone_names = [z.name for z in all_zones if z.ddns_enabled]
         failover_enabled = bool(secondaries) and bool(inventory.network.dhcp.dynamic_pools)
@@ -1391,7 +1679,44 @@ def build_configs(
             allow_recursion_items = [
                 f'key "{item[4:]}"' if item.startswith("key:") else item for item in raw_recursion
             ]
+            design = inventory.network.servers.get(srv_name) or ServerDesign()
+            carried = load_carried_files(inv_dir, srv_name)
+            if srv_cfg.paths.named_conf in carried:
+                carried_dynamic = _check_carried_named_conf(
+                    srv_name, srv_cfg.role, srv_cfg.paths.named_conf, carried, all_zones
+                )
+                manifest.ddns_zones.extend(
+                    z for z in carried_dynamic if z not in manifest.ddns_zones
+                )
+            if carried:
+                for remote, data in carried.items():
+                    manifest.files.append(
+                        _write_generated_file(
+                            output_dir=stage_build_dir,
+                            server_name=srv_name,
+                            remote_path=remote,
+                            content=data.decode("utf-8"),
+                        )
+                    )
+            zones_content = zones_tpl.render(
+                role=srv_cfg.role,
+                zones=all_zones,
+                primary_ip=str(primary_ip),
+                secondary_ips=[str(s) for s in secondary_ips],
+                ddns_key_name=inventory.network.dhcp.ddns_key_name,
+                zone_statements=design.zone_statements,
+            )
+            if srv_cfg.role == "primary" and design.zone_statements:
+                # allow-update may come from the shared statements: deploy must freeze those zones.
+                rendered = parse_named_conf(zones_content).zones
+                manifest.ddns_zones.extend(
+                    z.name
+                    for z in all_zones
+                    if z.name not in manifest.ddns_zones and named_zone_is_dynamic(rendered[z.name])
+                )
             named_content = named_tpl.render(
+                design=design,
+                zones_text=zones_content,
                 role=srv_cfg.role,
                 named_data_dir=srv_cfg.paths.named_data_dir,
                 adguard_host=srv_cfg.adguard_host,
@@ -1412,32 +1737,68 @@ def build_configs(
                 extra_key_includes=inventory.network.extra_key_includes,
                 zones_include_path=zones_include_path,
             )
-            manifest.files.append(
-                _write_generated_file(
-                    output_dir=stage_build_dir,
-                    server_name=srv_name,
-                    remote_path=srv_cfg.paths.named_conf,
-                    content=named_content,
+            if srv_cfg.paths.named_conf not in carried:
+                manifest.files.append(
+                    _write_generated_file(
+                        output_dir=stage_build_dir,
+                        server_name=srv_name,
+                        remote_path=srv_cfg.paths.named_conf,
+                        content=named_content,
+                    )
                 )
-            )
 
-            zones_content = zones_tpl.render(
-                role=srv_cfg.role,
-                zones=all_zones,
-                primary_ip=str(primary_ip),
-                secondary_ips=[str(s) for s in secondary_ips],
-                ddns_key_name=inventory.network.dhcp.ddns_key_name,
-            )
-            manifest.files.append(
-                _write_generated_file(
-                    output_dir=stage_build_dir,
-                    server_name=srv_name,
-                    remote_path=zones_include_path,
-                    content=zones_content,
+            if srv_cfg.paths.named_conf not in carried and not design.named_options:
+                manifest.files.append(
+                    _write_generated_file(
+                        output_dir=stage_build_dir,
+                        server_name=srv_name,
+                        remote_path=zones_include_path,
+                        content=zones_content,
+                    )
                 )
-            )
 
+            if srv_cfg.paths.dhcpd_conf in carried:
+                hosts_path = srv_cfg.paths.dhcpd_include
+                carried_dhcpd = carried[srv_cfg.paths.dhcpd_conf].decode("utf-8", errors="replace")
+                if hosts_path is None or f'include "{hosts_path}"' not in carried_dhcpd:
+                    raise BuildError(
+                        f"Carried {srv_cfg.paths.dhcpd_conf} of '{srv_name}' needs "
+                        "paths.dhcpd_include set and included by it (the host reservations)."
+                    )
+                manifest.files.append(
+                    _write_generated_file(
+                        output_dir=stage_build_dir,
+                        server_name=srv_name,
+                        remote_path=hosts_path,
+                        content=dhcpd_hosts_text,
+                    )
+                )
+                continue
+
+            # With the live design, the reservations stay in their own file as they do live.
+            hosts_include = (
+                srv_cfg.paths.dhcpd_include if inventory.network.dhcp.global_statements else None
+            )
+            if hosts_include is not None:
+                manifest.files.append(
+                    _write_generated_file(
+                        output_dir=stage_build_dir,
+                        server_name=srv_name,
+                        remote_path=hosts_include,
+                        content=dhcpd_hosts_text,
+                    )
+                )
+            peer_name = next(
+                (n for n, c in server_items if c.role != srv_cfg.role and n != srv_name), None
+            )
+            peer_design = inventory.network.servers.get(peer_name or "") or ServerDesign()
+            default_port = inventory.network.dhcp.failover_port
             dhcpd_content = dhcpd_tpl.render(
+                hosts_include=hosts_include,
+                lab_subnets=lab_subnets,
+                my_port=design.failover_port or default_port,
+                peer_port=peer_design.failover_port or default_port,
+                ddns_primary=design.ddns_primary or str(primary_ip),
                 role=srv_cfg.role,
                 dhcp=inventory.network.dhcp,
                 main_domain=main_domain,
@@ -1452,7 +1813,7 @@ def build_configs(
                 subnet_network=str(subnet.network_address),
                 subnet_netmask=str(subnet.netmask),
                 gateway=str(inventory.network.gateway) if inventory.network.gateway else None,
-                reserved_hosts=reserved_hosts,
+                dhcpd_hosts_text=dhcpd_hosts_text,
             )
             manifest.files.append(
                 _write_generated_file(
@@ -1477,6 +1838,7 @@ def build_configs(
                     runner=runner or _default_runner,
                     bind9_image=bind9_image,
                     dhcpd_image=dhcpd_image,
+                    zone_files=manifest.zone_files,
                 )
             )
 

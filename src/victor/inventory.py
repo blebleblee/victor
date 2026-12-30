@@ -45,18 +45,77 @@ def _validate_config_token(value: str, field_name: str, *, allow_slash: bool = F
     return cleaned
 
 
+def _count_braces_outside_quotes(stmt: str) -> tuple[int, int]:
+    opens = 0
+    closes = 0
+    in_quotes = False
+    escaped = False
+    for ch in stmt:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quotes:
+            escaped = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            continue
+        if not in_quotes:
+            if ch == "{":
+                opens += 1
+            elif ch == "}":
+                closes += 1
+    return opens, closes
+
+
+def _validate_statements(value: list[str]) -> list[str]:
+    """Check verbatim config statements: one line each, braces balanced over the list."""
+    depth = 0
+    for idx, stmt in enumerate(value):
+        _validate_single_line(stmt, f"statements[{idx}]")
+        opens, closes = _count_braces_outside_quotes(stmt)
+        depth += opens - closes
+        if depth < 0:
+            raise ValueError("Unbalanced '}' in config statements.")
+    if depth != 0:
+        raise ValueError("Unclosed '{' in config statements.")
+    return value
+
+
 class DynamicPoolDef(BaseModel):
     """Dynamic DHCP IP range within the managed subnet."""
 
     start: ipaddress.IPv4Address
     end: ipaddress.IPv4Address
     description: str = ""
+    statements: list[str] = Field(default_factory=list, description="Further pool statements.")
+
+    @field_validator("statements")
+    @classmethod
+    def validate_statements(cls, value: list[str]) -> list[str]:
+        return _validate_statements(value)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> DynamicPoolDef:
         """Ensure start <= end."""
         if int(self.start) > int(self.end):
             raise ValueError(f"Dynamic pool start {self.start} > end {self.end}")
+        return self
+
+
+class LabSubnetSettings(BaseModel):
+    """The rule for the DHCP subnet of every `extra_zones[].subnets` entry (offsets in it)."""
+
+    router: int = Field(default=1, ge=1)
+    pool_start: int = Field(default=50, ge=1)
+    pool_end: int = Field(default=150, ge=1)
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> LabSubnetSettings:
+        if self.pool_start > self.pool_end:
+            raise ValueError("lab_subnets.pool_start is after pool_end.")
+        if self.pool_start <= self.router <= self.pool_end:
+            raise ValueError("lab_subnets.router lies inside the pool.")
         return self
 
 
@@ -77,6 +136,21 @@ class DhcpServiceSettings(BaseModel):
     ddns_key_name: str | None = None
     ddns_key_include: str | None = None
     dynamic_pools: list[DynamicPoolDef] = Field(default_factory=list)
+    global_statements: list[str] = Field(
+        default_factory=list,
+        description="All global options and boot rules; replaces those victor renders otherwise.",
+    )
+    subnet_statements: list[str] = Field(
+        default_factory=list, description="Statements of the main subnet (with global_statements)."
+    )
+    lab_subnets: LabSubnetSettings | None = Field(
+        default=None, description="Set: every extra zone's subnets get a DHCP subnet by this rule."
+    )
+
+    @field_validator("global_statements", "subnet_statements")
+    @classmethod
+    def validate_statements(cls, value: list[str]) -> list[str]:
+        return _validate_statements(value)
 
     @field_validator("failover_peer_name")
     @classmethod
@@ -128,29 +202,6 @@ class ZoneExtraRecord(BaseModel):
         return cleaned
 
 
-def _count_braces_outside_quotes(stmt: str) -> tuple[int, int]:
-    opens = 0
-    closes = 0
-    in_quotes = False
-    escaped = False
-    for ch in stmt:
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_quotes:
-            escaped = True
-            continue
-        if ch == '"':
-            in_quotes = not in_quotes
-            continue
-        if not in_quotes:
-            if ch == "{":
-                opens += 1
-            elif ch == "}":
-                closes += 1
-    return opens, closes
-
-
 class BindStatementBlockConfig(BaseModel):
     """Semicolon-terminated BIND9 block (`acl`, `logging`, `controls`, `statistics-channels`)."""
 
@@ -159,18 +210,7 @@ class BindStatementBlockConfig(BaseModel):
     @field_validator("statements")
     @classmethod
     def validate_statements(cls, value: list[str]) -> list[str]:
-        depth = 0
-        cleaned: list[str] = []
-        for idx, stmt in enumerate(value):
-            _validate_single_line(stmt, f"statements[{idx}]")
-            opens, closes = _count_braces_outside_quotes(stmt)
-            depth += opens - closes
-            if depth < 0:
-                raise ValueError("Unbalanced '}' in BIND block statements.")
-            cleaned.append(stmt)
-        if depth != 0:
-            raise ValueError("Unclosed '{' in BIND block statements.")
-        return cleaned
+        return _validate_statements(value)
 
 
 class DnssecPolicyConfig(BindStatementBlockConfig):
@@ -193,12 +233,32 @@ class ZoneSettings(BaseModel):
     dnssec_policy: str | None = None
     key_directory: str | None = None
     inline_signing: bool = False
+    checkds: Literal["yes", "no", "explicit"] | None = None
     extra_records: list[ZoneExtraRecord] = Field(default_factory=list)
+    file: str | None = Field(
+        default=None,
+        description="Zone data file as named.conf names it (relative to the named data directory "
+        "or absolute); default master/<zone>.zone.",
+    )
+    refresh: str = "3H"
+    retry: str = "15M"
+    expire: str = "1W"
+    minimum: str = "1D"
 
-    @field_validator("name", "ttl")
+    @field_validator("name", "ttl", "refresh", "retry", "expire", "minimum")
     @classmethod
     def validate_zone_tokens(cls, value: str) -> str:
         return _validate_config_token(value, "zone_setting")
+
+    @field_validator("file")
+    @classmethod
+    def validate_zone_file(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _validate_config_token(value, "zone_file", allow_slash=True)
+        if ".." in cleaned.split("/"):
+            raise ValueError("Field 'zone_file' cannot contain '..'.")
+        return cleaned
 
     @field_validator("primary_ns", "admin_email", "dnssec_policy")
     @classmethod
@@ -216,6 +276,64 @@ class ZoneSettings(BaseModel):
     @classmethod
     def validate_nameservers(cls, value: list[str]) -> list[str]:
         return [_validate_config_token(ns, "nameservers") for ns in value]
+
+
+class UnmanagedZones(BaseModel):
+    """Zones victor declares but whose data it does not manage (root hint, empty zones)."""
+
+    type: Literal["master", "hint"] = "master"
+    file: str
+    names: list[str]
+    statements: list[str] = Field(default_factory=list, description="Further zone statements.")
+
+    @field_validator("file")
+    @classmethod
+    def validate_file(cls, value: str) -> str:
+        return _validate_config_token(value, "file", allow_slash=True)
+
+    @field_validator("names")
+    @classmethod
+    def validate_names(cls, value: list[str]) -> list[str]:
+        return [_validate_config_token(name, "zone_name") for name in value]
+
+    @field_validator("statements")
+    @classmethod
+    def validate_statements(cls, value: list[str]) -> list[str]:
+        return _validate_statements(value)
+
+
+class ServerDesign(BaseModel):
+    """What differs between the servers (`network.servers.<name>`, ADR 0005)."""
+
+    named_options: list[str] = Field(
+        default_factory=list,
+        description="The whole `options` block; replaces the options victor renders otherwise.",
+    )
+    named_includes: list[str] = Field(default_factory=list)
+    zone_statements: list[str] = Field(
+        default_factory=list,
+        description="Statements of every managed zone besides type, file and DNSSEC settings.",
+    )
+    unmanaged_zones: list[UnmanagedZones] = Field(default_factory=list)
+    ddns_primary: str | None = Field(
+        default=None, description="`primary` of the dhcpd `zone` statements on this server."
+    )
+    failover_port: int | None = Field(default=None, ge=1, le=65535)
+
+    @field_validator("named_options", "zone_statements")
+    @classmethod
+    def validate_statements(cls, value: list[str]) -> list[str]:
+        return _validate_statements(value)
+
+    @field_validator("named_includes")
+    @classmethod
+    def validate_includes(cls, value: list[str]) -> list[str]:
+        return [_validate_config_token(item, "include", allow_slash=True) for item in value]
+
+    @field_validator("ddns_primary")
+    @classmethod
+    def validate_ddns_primary(cls, value: str | None) -> str | None:
+        return _validate_config_token(value, "ddns_primary") if value is not None else None
 
 
 class NetworkInventory(BaseModel):
@@ -240,6 +358,14 @@ class NetworkInventory(BaseModel):
     extra_key_includes: list[str] = Field(default_factory=list)
     dhcp: DhcpServiceSettings = Field(default_factory=DhcpServiceSettings)
     zones: dict[str, ZoneSettings] = Field(default_factory=dict)
+    servers: dict[str, ServerDesign] = Field(
+        default_factory=dict, description="Per-server settings, by the server name in victor.yaml."
+    )
+    auto_delegations: bool = Field(
+        default=True,
+        description="Add NS records for child zones into their parent zone (off when the live "
+        "parent zones carry none: the same servers serve the children).",
+    )
 
     @field_validator("dnssec_policies", "acls")
     @classmethod
@@ -314,6 +440,13 @@ class NetworkInventory(BaseModel):
                 raise ValueError(
                     f"Dynamic pool {pool.start}-{pool.end} lies outside subnet {self.subnet_cidr}"
                 )
+        lab = self.dhcp.lab_subnets
+        if lab is not None:
+            for ez in self.extra_zones:
+                for cidr in ez.subnets:
+                    size = ipaddress.IPv4Network(cidr, strict=False).num_addresses
+                    if max(lab.router, lab.pool_end) >= size - 1:
+                        raise ValueError(f"dhcp.lab_subnets does not fit into {cidr}.")
         return self
 
 
@@ -366,6 +499,29 @@ class HostEntry(BaseModel):
     status: HostStatus = "active"
     room: str | None = None
     aliases: list[str] = Field(default_factory=list)
+    dns: Literal["static", "ddns"] = Field(
+        default="static",
+        description="static: victor writes the A/PTR records; ddns: the DHCP server registers the "
+        "name itself (A + DHCID), victor writes none and keeps the DHCP-made records.",
+    )
+    ttl: str | None = Field(default=None, description="TTL of the host's A and PTR records.")
+    ptr: bool = Field(default=True, description="Write the reverse PTR record (static hosts).")
+    dhcp_name: str | None = Field(
+        default=None, description="Name of the dhcpd `host` declaration when it differs."
+    )
+    dhcp_statements: list[str] | None = Field(
+        default=None,
+        description="dhcpd statements of the host block besides `hardware ethernet` and "
+        "`fixed-address`, verbatim (imported); None: victor's defaults (host-name, ddns-hostname). "
+        "A `dynamic` host with a MAC and statements gets a host block without fixed-address.",
+    )
+    dhcp_disabled: str | None = Field(
+        default=None,
+        description="Switched-off reservation: the build writes the host block as a comment line "
+        "`#<tag> host ...` (dhcpd ignores it) with this text as the tag, e.g. `OFF-20261216` "
+        "(may be empty). Only for `retired` hosts with a MAC: they make no DNS records and take "
+        "no part in the address/MAC uniqueness checks.",
+    )
     description: str = ""
     last_seen: str | None = None
     last_discovery_at: str | None = None
@@ -401,6 +557,58 @@ class HostEntry(BaseModel):
         if not MAC_RE.match(norm):
             raise ValueError(f"Invalid MAC address '{value}'; expected xx:xx:xx:xx:xx:xx.")
         return norm
+
+    @field_validator("dhcp_name")
+    @classmethod
+    def validate_dhcp_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_config_token(value, "dhcp_name")
+
+    @field_validator("dhcp_statements")
+    @classmethod
+    def validate_dhcp_statements(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        out = []
+        for stmt in value:
+            cleaned = _validate_single_line(stmt.strip(), "dhcp_statements")
+            if not cleaned or any(c in cleaned for c in ";{}") or cleaned.count('"') % 2:
+                raise ValueError(f"Invalid dhcpd host statement {stmt!r}.")
+            out.append(cleaned)
+        return out
+
+    @field_validator("dhcp_disabled")
+    @classmethod
+    def validate_dhcp_disabled(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if re.search(r"\s", value) or _CONFIG_UNSAFE_CHARS_RE.search(value):
+            raise ValueError("Field 'dhcp_disabled' must be one tag without whitespace.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_dhcp_disabled_host(self) -> HostEntry:
+        if self.dhcp_disabled is not None:
+            if self.status != "retired":
+                raise ValueError(
+                    f"Host '{self.hostname}' has dhcp_disabled set: its status must be 'retired'."
+                )
+            if self.mac is None:
+                raise ValueError(
+                    f"Host '{self.hostname}' has dhcp_disabled set but no MAC address."
+                )
+        return self
+
+    @field_validator("ttl")
+    @classmethod
+    def validate_host_ttl(cls, value: str | None) -> str | None:
+        """TTL token (seconds or BIND units such as 1H)."""
+        if value is None:
+            return None
+        if not re.fullmatch(r"(?i)(\d+[smhdw]?)+", value.strip()):
+            raise ValueError(f"Invalid TTL '{value}'.")
+        return value.strip()
 
     @field_validator("aliases")
     @classmethod
@@ -655,3 +863,68 @@ def save_inventory(inventory: Inventory, inv_dir: Path) -> None:
     _atomic_write_text(inv_dir / "network.yaml", _dump_yaml(validated.network))
     _atomic_write_text(inv_dir / "rooms.yaml", _dump_yaml(RoomsFile(rooms=sorted_rooms)))
     _atomic_write_text(inv_dir / "hosts.yaml", _dump_yaml(HostsFile(hosts=validated.hosts)))
+
+
+# --- Carried server files -------------------------------------------------------------------------
+# Parts of the live configuration that victor does not model (named.conf with its options, logging,
+# ACLs and zone statements, its include files, and the data files of unmanaged zones such as the
+# root hint or the RFC 1918 empty zones) are imported verbatim to
+# `inventory/carried/<server>/<path>`
+# and written back unchanged by `victor build`. Key material is never carried.
+
+CARRIED_DIRNAME = "carried"
+_CARRIED_SECRET_RE = re.compile(
+    r"\bsecret\s+\"|-----BEGIN [A-Z ]*PRIVATE KEY-----|^Private-key-format:", re.MULTILINE
+)
+
+
+def carried_secret_reason(remote_path: str, content: bytes) -> str | None:
+    """Why a file must not be carried into the inventory (Git), or None."""
+    base = remote_path.rsplit("/", 1)[-1]
+    if base.endswith((".private", ".key", ".state")) or base == "rndc.key":
+        return "key file name"
+    if _CARRIED_SECRET_RE.search(content.decode("utf-8", errors="replace")):
+        return "contains key material"
+    return None
+
+
+def carried_root(inv_dir: Path, server: str) -> Path:
+    return inv_dir / CARRIED_DIRNAME / server
+
+
+def load_carried_files(inv_dir: Path, server: str) -> dict[str, bytes]:
+    """Map remote absolute path -> content for one server's carried files (empty when none)."""
+    root = carried_root(inv_dir, server)
+    if not root.is_dir():
+        return {}
+    out: dict[str, bytes] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            remote = "/" + path.relative_to(root).as_posix()
+            content = path.read_bytes()
+            reason = carried_secret_reason(remote, content)
+            if reason is not None:
+                raise ValueError(f"Carried file {path} refused: {reason}.")
+            out[remote] = content
+    return out
+
+
+def save_carried_files(inv_dir: Path, server: str, files: dict[str, bytes]) -> None:
+    """Replace one server's carried files."""
+    root = carried_root(inv_dir, server)
+    if root.exists():
+        for path in sorted(root.rglob("*"), reverse=True):
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+            else:
+                path.rmdir()
+    for remote, content in files.items():
+        reason = carried_secret_reason(remote, content)
+        if reason is not None:
+            raise ValueError(f"Refusing to carry {remote}: {reason}.")
+        rel = remote.lstrip("/")
+        if not rel or ".." in rel.split("/"):
+            raise ValueError(f"Invalid carried path {remote!r}.")
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)

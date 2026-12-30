@@ -296,7 +296,7 @@ def test_reconcile_skips_configured_gateway_without_host_entry() -> None:
         [
             DiscoveredDevice(
                 ip=ipaddress.IPv4Address("192.168.0.1"),
-                mac="fc:ec:da:43:57:54",
+                mac="02:00:00:00:00:99",
                 sources=["neigh:primary"],
             )
         ],

@@ -8,10 +8,17 @@ import subprocess
 import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from victor.build import BuildError, build_configs, reverse_subnets_for_cidr
+from victor.build import (
+    BuildError,
+    _DhcpHostView,
+    build_configs,
+    render_dhcpd_hosts,
+    reverse_subnets_for_cidr,
+)
 from victor.config import HypervisorZoneConfig, VictorConfig
 from victor.inventory import (
     DhcpServiceSettings,
@@ -20,6 +27,7 @@ from victor.inventory import (
     HostEntry,
     Inventory,
     NetworkInventory,
+    RoomDef,
     ZoneExtraRecord,
     ZoneSettings,
     save_inventory,
@@ -711,3 +719,87 @@ def test_build_refuses_unowned_files_under_server_output(
 
     assert unrelated.read_text(encoding="utf-8") == "unrelated"
     assert (tmp_path / "build-manifest.json").exists() == already_built
+
+
+def _host_view(name: str, ip: str | None, **kw: object) -> _DhcpHostView:
+    fields: dict[str, Any] = {
+        "dhcp_name": name,
+        "hostname": name,
+        "mac": "aa:bb:cc:00:00:01",
+        "ip": ip,
+        "zone": "main",
+        "zone_domain": "example.test",
+        **kw,
+    }
+    return _DhcpHostView(**fields)
+
+
+def _banner(title: str) -> list[str]:
+    return ["#" * len(title), title, "#" * len(title)]
+
+
+def test_render_dhcpd_hosts_groups_rooms_one_line_per_host() -> None:
+    rooms = {
+        room_id: RoomDef.model_validate({"description": desc, "start_ip": start, "end_ip": end})
+        for room_id, desc, start, end in (
+            ("lab", "", "192.168.241.1", "192.168.241.254"),
+            ("garaz", "garaz", "192.168.240.30", "192.168.240.39"),
+            ("obyvak", "obyvak a loznice", "192.168.240.50", "192.168.240.59"),
+        )
+    }
+    hosts = [
+        _host_view("plug", None, statements=["always-broadcast on"]),
+        _host_view("tv", "192.168.240.58", room="obyvak"),
+        _host_view("vacuum", "192.168.240.76", room="obyvak"),
+        _host_view("printer", "192.168.240.38", room="garaz"),
+        _host_view("print1", "192.168.240.33", room="garaz"),
+        _host_view(
+            "lamp",
+            "192.168.240.108",
+            statements=['option host-name "lamp"', "ddns-updates off"],
+            description="RFC compliant\nname",
+        ),
+        _host_view("node", "192.168.241.10", room="lab", zone="lab", zone_domain="lab.test"),
+        _host_view("orphan", "192.168.240.9", room="nowhere"),
+        _host_view("a-very-long-hostname-x", "192.168.240.7"),
+    ]
+    text = render_dhcpd_hosts(hosts, rooms)
+    mac = "hardware ethernet aa:bb:cc:00:00:01"
+
+    def line(name: str, ip: str, extra: str = "") -> str:
+        names = f'option host-name "{name}"; ddns-hostname "{name}";'
+        return f"host {name} \t\t{{ {mac}; {names}{extra} fixed-address {ip}; }}"
+
+    assert text.splitlines() == [
+        *_banner("### garaz 192.168.240.30-39"),
+        line("print1", "192.168.240.33"),
+        line("printer", "192.168.240.38"),
+        "",
+        *_banner("### obyvak a loznice 192.168.240.50-59"),
+        line("tv", "192.168.240.58"),
+        line("vacuum", "192.168.240.76"),
+        "",
+        *_banner("### lab 192.168.241.1-254"),
+        line("node", "192.168.241.10", ' option domain-name "lab.test";'),
+        "",
+        # Unassigned (or unknown-room) hosts last, by IP; a long name gets a single space.
+        line("a-very-long-hostname-x", "192.168.240.7").replace(" \t\t{", " {"),
+        line("orphan", "192.168.240.9"),
+        f"host lamp \t\t{{ ddns-updates off; {mac}; "
+        'option host-name "lamp"; fixed-address 192.168.240.108; }   # RFC compliant name',
+        f"host plug \t\t{{ {mac}; always-broadcast on; }}",
+    ]
+    assert text.endswith("}\n")
+    # The one-line form still parses back to the same reservations.
+    parsed = {h.name: h for h in parse_dhcpd_conf(text).hosts}
+    assert parsed["lamp"].fixed_addresses == ["192.168.240.108"]
+    assert parsed["lamp"].statements[0] == "ddns-updates off"
+    assert parsed["plug"].fixed_addresses == []
+    assert len(parsed) == len(hosts)
+
+
+def test_render_dhcpd_hosts_without_rooms_is_a_plain_ip_ordered_list() -> None:
+    hosts = [_host_view("b", "192.168.240.20"), _host_view("a", "192.168.240.10")]
+    lines = render_dhcpd_hosts(hosts, {}).splitlines()
+    assert [ln.split()[1] for ln in lines] == ["a", "b"]
+    assert render_dhcpd_hosts([], {}) == ""

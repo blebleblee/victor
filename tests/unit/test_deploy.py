@@ -22,6 +22,7 @@ from victor.inventory import (
     HostEntry,
     Inventory,
     NetworkInventory,
+    ZoneSettings,
     load_inventory,
     save_inventory,
 )
@@ -55,6 +56,7 @@ class FakeDeployTransport(RemoteTransport):
         self.stage_counter = 0
         self.closed = False
         self.transfer_source: FakeDeployTransport | None = None
+        self.zone_paths: dict[str, str] = {}
 
     def run(self, command: str, *, sudo: bool = False) -> CommandResult:
         full = f"sudo -n {command}" if (sudo and self.server.use_sudo) else command
@@ -106,8 +108,8 @@ class FakeDeployTransport(RemoteTransport):
                 return CommandResult(full, 9, "", "connection timed out")
             domain, query_type = shlex.split(command)[2:4]
             if query_type == "SOA":
-                path = f"/var/lib/named/master/{domain}.zone"
                 source = self.transfer_source or self
+                path = source.zone_paths.get(domain, f"/var/lib/named/master/{domain}.zone")
                 data = source.files.get(path)
                 soa = parse_zone_file(data.decode(), origin=domain).soa if data else None
                 serial = soa.serial if soa else 2026112401
@@ -1298,3 +1300,107 @@ def test_deploy_releases_owned_locks_on_contention(tmp_path: Path) -> None:
     assert not any("rmdir " in c for c in transports["primary"].commands)
     assert all(tr.closed for tr in transports.values())
     assert all(not tr.files for tr in transports.values())
+
+
+def test_deploy_freezes_and_splices_zones_kept_under_their_live_file_names(
+    tmp_path: Path,
+) -> None:
+    """Zones whose file is not `<origin>.zone` (as named.conf names it) are still frozen,
+    re-read after the freeze, spliced, and serial-bumped above live."""
+    inv = Inventory(
+        network=NetworkInventory(
+            subnet_cidr="192.168.0.0/23",
+            gateway=ipaddress.IPv4Address("192.168.0.1"),
+            zones={
+                "main": ZoneSettings(name="home.arpa", file="master/home.arpa"),
+                "1.168.192.in-addr.arpa": ZoneSettings(
+                    name="1.168.192.in-addr.arpa", file="/var/lib/named/master/db.192.168.1"
+                ),
+            },
+        ),
+        hosts=[
+            HostEntry(
+                hostname="nas",
+                zone="main",
+                ip=ipaddress.IPv4Address("192.168.0.10"),
+                mac="aa:bb:cc:dd:ee:10",
+                mode="reserved",
+                status="active",
+            )
+        ],
+    )
+    save_inventory(inv, tmp_path / "inventory")
+    manifest = build_configs(
+        _config(),
+        base_dir=tmp_path,
+        validate=False,
+        now=datetime(2026, 11, 24, 19, 0, 0, tzinfo=UTC),
+    )
+    assert manifest.zone_files["/var/lib/named/master/home.arpa"] == "home.arpa"
+    assert manifest.zone_files["/var/lib/named/master/db.192.168.1"] == "1.168.192.in-addr.arpa"
+
+    live_zone = (
+        b"$ORIGIN home.arpa.\n$TTL 1D\n"
+        b"@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2099010101 3H 15M 1W 1D )\n"
+        b"  IN NS ns1.home.arpa.\n"
+        b"live-guest IN A 192.168.1.140\n"
+        b"           IN DHCID ( AABBCCDD )\n"
+    )
+    live_rev = (
+        b"$ORIGIN 1.168.192.in-addr.arpa.\n$TTL 1D\n"
+        b"@ IN SOA ns1.home.arpa. admin.home.arpa. ( 2026112450 3H 15M 1W 1D )\n"
+        b"  IN NS ns1.home.arpa.\n"
+        b"140 IN PTR live-guest.home.arpa.\n"
+        b"    IN DHCID ( AABBCCDD )\n"
+    )
+    transports: dict[str, FakeDeployTransport] = {}
+
+    def factory(srv: ServerConfig) -> RemoteTransport:
+        files = {"/etc/named.conf": b"// old\n", "/etc/dhcpd.conf": b"# old\n"}
+        if srv.role == "primary":
+            files["/var/lib/named/master/home.arpa"] = live_zone
+            files["/var/lib/named/master/db.192.168.1"] = live_rev
+        tr = FakeDeployTransport(srv, files=files)
+        tr.zone_paths = {origin: path for path, origin in manifest.zone_files.items()}
+        transports[srv.role] = tr
+        if srv.role == "primary" and "secondary" in transports:
+            transports["secondary"].transfer_source = tr
+        return tr
+
+    preview = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        dry_run=True,
+        allow_unvalidated=True,
+        transport_factory=factory,
+    )
+    assert preview.succeeded is True
+    by_path = {d.remote_path: d.unified_diff for d in preview.diffs if d.server == "primary"}
+    # Dry-run splices live DHCID-backed records and keeps the serial above live.
+    assert "+live-guest" in by_path["/var/lib/named/master/home.arpa"].replace(" ", "")
+    assert "2099010102" in by_path["/var/lib/named/master/home.arpa"]
+    assert not any("rndc" in c for c in transports["primary"].commands)
+
+    report = deploy_workspace(
+        _config(),
+        base_dir=tmp_path,
+        auto_approve=True,
+        allow_unvalidated=True,
+        transport_factory=factory,
+        now=datetime(2026, 11, 24, 19, 1, 0, tzinfo=UTC),
+    )
+    assert report.succeeded is True, report.error
+    pri = transports["primary"]
+    assert "sudo -n rndc freeze home.arpa" in pri.commands
+    assert "sudo -n rndc freeze 1.168.192.in-addr.arpa" in pri.commands
+    assert "sudo -n rndc thaw home.arpa" in pri.commands
+    # Remote named-checkzone ran on the zone under its live file name.
+    assert any(
+        "named-checkzone" in c and "master/home.arpa" in c and "home.arpa.zone" not in c
+        for c in pri.commands
+    )
+    deployed = pri.files["/var/lib/named/master/home.arpa"]
+    assert b"live-guest" in deployed
+    assert parse_zone_file(deployed.decode(), origin="home.arpa").soa.serial > 2099010101  # type: ignore[union-attr]
+    assert b"140.1.168.192.in-addr.arpa." in pri.files["/var/lib/named/master/db.192.168.1"]
+    assert "/var/lib/named/master/home.arpa.zone" not in pri.files

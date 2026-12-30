@@ -21,6 +21,7 @@ from victor.build import (
     compute_build_input_hashes,
     extract_preserved_ddns_records,
     reverse_subnets_for_cidr,
+    zone_origin_for_path,
 )
 from victor.config import ServerConfig, VictorConfig
 from victor.inventory import Inventory, inventory_dir_path, inventory_exists, load_inventory
@@ -33,8 +34,11 @@ _DEPLOY_LOCK = "/var/backups/victor/.deploy-lock"
 _BACKUP_DIR_NAME_RE = re.compile(r"^([0-9]{8}T[0-9]{6}Z)(?:-([0-9]+))?$")
 
 
-def _zone_origin_from_path(remote_path: str) -> str:
-    return posixpath.basename(remote_path)[: -len(".zone")]
+def _zone_origin_from_path(
+    remote_path: str, zone_files: dict[str, str] | None = None
+) -> str | None:
+    """Zone origin of a deployed file: the manifest's zone map, else the `<origin>.zone` name."""
+    return zone_origin_for_path(remote_path, zone_files)
 
 
 def _backup_dir_sort_key(name: str) -> tuple[str, int]:
@@ -158,7 +162,9 @@ def _load_verified_manifest_targets(
     server_filter: str | None,
     allow_unvalidated: bool = False,
     inventory: Inventory | None = None,
-) -> tuple[dict[str, list[tuple[str, bytes]]], list[str], dict[str, int], set[str] | None]:
+) -> tuple[
+    dict[str, list[tuple[str, bytes]]], list[str], dict[str, int], set[str] | None, dict[str, str]
+]:
     """Load and SHA-256 verify generated files against `build-manifest.json`."""
     if not generated_dir.is_dir():
         raise DeployError(
@@ -227,7 +233,7 @@ def _load_verified_manifest_targets(
     managed = (
         {n.lower() for n in manifest.managed_hostnames} if manifest.managed_hostnames else None
     )
-    return targets, ddns_zones, dict(manifest.serials), managed
+    return targets, ddns_zones, dict(manifest.serials), managed, dict(manifest.zone_files)
 
 
 def _ordered_server_names(config: VictorConfig, selected: set[str]) -> list[str]:
@@ -717,6 +723,7 @@ def _rollback_server(
     thawed_zones: list[str],
     deployed_serials: dict[str, int],
     result: ServerDeployResult,
+    zone_files: dict[str, str] | None = None,
 ) -> None:
     """Re-freeze DDNS zones, restore backups (bumping serial if needed), thaw, and reload."""
     rollback_ok = True
@@ -746,7 +753,7 @@ def _rollback_server(
     protected_paths = {
         path
         for path in (*backed_up_paths, *created_paths)
-        if path.endswith(".zone") and _zone_origin_from_path(path) in unsafe_zones
+        if _zone_origin_from_path(path, zone_files) in unsafe_zones
     }
     for path in sorted(protected_paths):
         result.warnings.append(
@@ -757,8 +764,9 @@ def _rollback_server(
         if remote_path in protected_paths:
             continue
         backup_file = posixpath.join(backup_dir, remote_path.lstrip("/"))
-        if server_cfg.role == "primary" and remote_path.endswith(".zone"):
-            zone_origin = _zone_origin_from_path(remote_path)
+        rollback_origin = _zone_origin_from_path(remote_path, zone_files)
+        if server_cfg.role == "primary" and rollback_origin is not None:
+            zone_origin = rollback_origin
             deployed_ser = deployed_serials.get(zone_origin, 0)
             if deployed_ser > 0:
                 try:
@@ -889,6 +897,7 @@ def _preview_server_targets(
     preview_live_files: dict[tuple[str, str], bytes],
     srv_res: ServerDeployResult,
     report: DeployReport,
+    zone_files: dict[str, str] | None = None,
 ) -> list[tuple[str, bytes]]:
     """Connect read-only, resolve live serial/DDNS updates, and append unified diffs."""
     srv_files: list[tuple[str, bytes]] = []
@@ -900,8 +909,9 @@ def _preview_server_targets(
             existing = transport.read_bytes(remote_path)
             preview_live_files[(srv_name, remote_path)] = existing
 
-        if srv_cfg.role == "primary" and existing is not None and remote_path.endswith(".zone"):
-            zone_origin = _zone_origin_from_path(remote_path)
+        preview_origin = _zone_origin_from_path(remote_path, zone_files)
+        if srv_cfg.role == "primary" and existing is not None and preview_origin is not None:
+            zone_origin = preview_origin
             live_text = existing.decode("utf-8", errors="replace")
             if live_named_dir is None and "$include" in live_text.lower():
                 live_named_dir = _resolve_live_named_directory(
@@ -977,6 +987,7 @@ def _freeze_and_refresh_primary(
     deployed_serials: dict[str, int],
     srv_res: ServerDeployResult,
     frozen_zones: list[str],
+    zone_files: dict[str, str] | None = None,
 ) -> tuple[list[tuple[str, bytes]], bool]:
     """Freeze DDNS zones and re-splice if live files drifted since Phase 1 preview."""
     if freeze_ddns and srv_cfg.role == "primary":
@@ -987,9 +998,9 @@ def _freeze_and_refresh_primary(
             else:
                 detail = (fr_res.stderr or fr_res.stdout).strip() or f"exit {fr_res.returncode}"
                 had_live_file = any(
-                    _zone_origin_from_path(path) == zone and (srv_name, path) in preview_live_files
+                    _zone_origin_from_path(path, zone_files) == zone
+                    and (srv_name, path) in preview_live_files
                     for path, _ in raw_targets
-                    if path.endswith(".zone")
                 )
                 missing_zone = detail.lower() == "rndc: 'freeze' failed: not found"
                 if had_live_file or not missing_zone:
@@ -1005,8 +1016,9 @@ def _freeze_and_refresh_primary(
     remote_loader = _make_remote_file_loader(transport)
     live_named_dir: str | None = None
     for remote_path, content_bytes in current_payloads:
-        if remote_path.endswith(".zone") and transport.file_exists(remote_path):
-            zone_origin = _zone_origin_from_path(remote_path)
+        refresh_origin = _zone_origin_from_path(remote_path, zone_files)
+        if refresh_origin is not None and transport.file_exists(remote_path):
+            zone_origin = refresh_origin
             if zone_origin in frozen_zones:
                 live_bytes = transport.read_bytes(remote_path)
                 if live_bytes != preview_live_files.get((srv_name, remote_path)):
@@ -1062,6 +1074,7 @@ def _backup_stage_and_validate_server(
     stage_dir: str,
     payloads: list[tuple[str, bytes]],
     srv_res: ServerDeployResult,
+    zone_files: dict[str, str] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Back up live files/keys, upload staged configs, and run remote validators."""
     backup_dir = f"/var/backups/victor/{deploy_id}"
@@ -1122,18 +1135,19 @@ def _backup_stage_and_validate_server(
                 detail = (cp_res.stderr or cp_res.stdout).strip() or f"exit {cp_res.returncode}"
                 srv_res.warnings.append(f"Primary key backup failed in {key_bak_dir}: {detail}")
 
-    zone_files: list[tuple[str, str]] = []
+    staged_zones: list[tuple[str, str]] = []
     for remote_path, data in payloads:
         staged_path = posixpath.join(stage_dir, remote_path.lstrip("/"))
         transport.write_bytes(staged_path, data)
-        if remote_path.endswith(".zone"):
-            zone_files.append((_zone_origin_from_path(remote_path), remote_path))
+        staged_origin = _zone_origin_from_path(remote_path, zone_files)
+        if staged_origin is not None:
+            staged_zones.append((staged_origin, remote_path))
 
     _run_remote_validation(
         transport=transport,
         server_cfg=srv_cfg,
         stage_dir=stage_dir,
-        zone_files=zone_files,
+        zone_files=staged_zones,
         extra_key_paths=_collect_staged_key_includes(payloads, srv_cfg.paths.named_conf),
     )
     srv_res.validated = True
@@ -1218,7 +1232,13 @@ def deploy_workspace(
     gen_root = generated_dir or (base_dir / config.workspace.generated_dir)
     inv_dir = inventory_dir_path(config, base_dir)
     loaded_inv = load_inventory(inv_dir) if inventory_exists(inv_dir) else None
-    targets, ddns_zones, deployed_serials, manifest_managed = _load_verified_manifest_targets(
+    (
+        targets,
+        ddns_zones,
+        deployed_serials,
+        manifest_managed,
+        zone_files,
+    ) = _load_verified_manifest_targets(
         config,
         generated_dir=gen_root,
         server_filter=server_filter,
@@ -1277,6 +1297,7 @@ def deploy_workspace(
                 preview_live_files=preview_live_files,
                 srv_res=report.servers[srv_name],
                 report=report,
+                zone_files=zone_files,
             )
 
         if dry_run:
@@ -1326,6 +1347,7 @@ def deploy_workspace(
                 deployed_serials=deployed_serials,
                 srv_res=srv_res,
                 frozen_zones=frozen_by_server[srv_name],
+                zone_files=zone_files,
             )
             thawed_by_server[srv_name] = []
             final_payloads[srv_name] = refreshed
@@ -1344,6 +1366,7 @@ def deploy_workspace(
                 stage_dir=stage_dir,
                 payloads=final_payloads[srv_name],
                 srv_res=srv_res,
+                zone_files=zone_files,
             )
             backups_by_server[srv_name] = (backup_dir, backed_up, created)
 
@@ -1409,6 +1432,7 @@ def deploy_workspace(
                     thawed_zones=thawed_by_server.get(srv_name, []),
                     deployed_serials=deployed_serials,
                     result=report.servers[srv_name],
+                    zone_files=zone_files,
                 )
             report.rolled_back = bool(swapped_servers) and all(
                 report.servers[s].rolled_back for s in swapped_servers
